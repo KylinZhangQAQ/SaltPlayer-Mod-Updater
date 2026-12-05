@@ -4,13 +4,13 @@
 
 一个面向 **Salt Player for Windows（SPW）** 的本地插件管理工具。它会扫描 `workshop/plugins` 下的全部模组，读取每个模组清单里的 GitHub 仓库地址，检查 GitHub Releases，并提供带进度、错误码、失败原因和确认安装的一键更新流程。
 
-当前版本：**1.7.2** · [更新日志](CHANGELOG.md)
+当前版本：**1.8.0** · [更新日志](CHANGELOG.md)
 
 > **AI 声明 / AI Disclosure**  
 > 本项目的插件代码、界面、构建脚本和文档均由 AI 生成；仅使用 SPW Workshop API、PF4J 等第三方依赖。没有人工编写插件业务代码。
 
 > **适用版本**  
-> 本插件面向 **微软商店版（Microsoft Store）Salt Player for Windows**。实测环境为 **1.19.3**，Workshop API `0.1.0-dev22`。Steam 版的目录结构相同；Steam 创意工坊内容由 Steam 客户端订阅和下载，本插件只在插件市场读取公开工坊元数据并跳转，不绕过 Steam。
+> 本插件面向 **Salt Player for Windows（SPW）**（支持微软商店版与 Steam 版）。编译与 API 基线已更新至 **SPW Workshop API `0.1.0-dev25`**，已在 **Microsoft Store Salt Player `1.20.0.0`** 实机验证通过（同时兼容 `1.19.3`）。Steam 创意工坊内容由 Steam 客户端订阅和下载，本插件只在插件市场读取公开工坊元数据并跳转，不绕过 Steam。
 
 > **⚠️ GitHub API 限制（重要）**  
 > 未登录 GitHub 的匿名 API 限额只有 **60 次/小时**，批量检查、频繁重试或连续检查多个模组时很容易触发 `403 rate limit`。  
@@ -50,10 +50,10 @@
 
 ## 安装
 
-1. 下载 `plugin-dev.saltupdater-1.7.2.spmod`。
+1. 下载 `plugin-dev.saltupdater-1.8.0.spmod`。
 2. 打开 Salt Player → **设置 → 创意工坊 → 模组管理 → 导入模组**。
 3. 选择 `.spmod`，确认名称后导入。
-4. 在模组操作菜单选择 **启用**；本插件不申请权限，直接启用即可。
+4. 在模组操作菜单选择 **启用**；按需勾选权限（`key-bindings` 用于 `Ctrl+Alt+U` 快捷键，`class-transform` 用于标题栏原生按钮；两者均不勾选时，仍可通过配置页按钮完整使用更新中心）。
 5. 打开该模组的 **配置**，点击 **打开模组更新中心**。
 
 > 也可以直接把 `.spmod` 放在 `workshop/plugins` 下并解压为同名目录，再把 `dev.saltupdater` 写入 `enabled.txt`。推荐仍然使用官方的“导入模组”流程。
@@ -162,9 +162,10 @@ Token 教程在设置里的 **如何获取**，或配置页的 **如何获取 Gi
 
 - JDK 25 或更高（构建脚本默认找 `JAVA_HOME`，其次 `D:\JDK26`）。
 - 本仓库 `tools/` 下的编译依赖：
-  - `spw-api.jar`（SPW Workshop API `0.1.0-dev22`，Apache-2.0）
+  - `spw-api.jar`（SPW Workshop API `0.1.0-dev25`，Apache-2.0）
   - `pf4j-3.12.0.jar`（Apache-2.0）
-  - `jna-5.17.0.jar`（Apache-2.0，用于实验性标题栏悬浮按钮）
+  - `kotlin-stdlib-2.4.20.jar`（Apache-2.0）
+  - `jna-5.17.0.jar`（Apache-2.0）
 
 Windows：
 
@@ -176,7 +177,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 产物：
 
 ```
-build/libs/plugin-dev.saltupdater-1.7.2.spmod；内部测试包使用 `build.ps1 -Test`，文件名带 `-test.yyyyMMddHHmm`，manifest 版本保持当前正式版本号。
+build/libs/plugin-dev.saltupdater-1.8.0.spmod；内部测试包使用 `build.ps1 -Test`，文件名带 `-test.yyyyMMddHHmm`，manifest 版本保持当前正式版本号。
 ```
 
 `build.ps1` 只做三件事：`javac --release 25` 编译、复制资源、用 `tools/Build.java` 生成 `.spmod`。插件运行时只依赖 `java.base` + `java.desktop`，不打包任何第三方运行时库。
@@ -237,7 +238,7 @@ src/main/java/dev/saltupdater/
 
 ## 安全与隐私
 
-- 插件在 Salt Player 进程内运行；Workshop 权限机制不是 OS 沙箱。本插件不申请任何宿主权限。
+- 插件在 Salt Player 进程内运行；Workshop 权限机制不是 OS 沙箱。本插件仅声明 `key-bindings`（快捷键）和 `class-transform`（可选标题栏原生按钮）两项按需权限，均可在启用弹窗中拒绝而不影响核心功能。
 - 只读取 `workshop/plugins` 下的清单和 `.spmod` 元数据；只写入插件自己的数据目录和用户在界面中确认的模组文件。
 - 网络请求只发给 `api.github.com`、`github.com` 和 GitHub Release 资产域名；不会上传本地曲库、模组列表或 Token。
 - Token 只保存在本机 `workshop/data/dev.saltupdater/config.json`，请勿把该文件分享给他人。

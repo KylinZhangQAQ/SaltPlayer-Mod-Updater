@@ -2,10 +2,10 @@
 
 ## 基线
 
-- 基线版本：`1.7.2`（安装失败恢复、当前用户字体）
-- 上一发布版本：`1.7.1`
-- 宿主：Microsoft Store Salt Player for Windows 1.19.3
-- Workshop API：`0.1.0-dev22`
+- 基线版本：`1.8.0`（Salt Player 1.20 适配、Workshop API `0.1.0-dev25`）
+- 上一发布版本：`1.7.2`
+- 宿主：Microsoft Store Salt Player for Windows 1.20.0.0
+- Workshop API：`0.1.0-dev25`
 - JDK：25
 - 主题：深色 / 浅色
 - 构建产物：`build/libs/plugin-dev.saltupdater-<version>.spmod`
