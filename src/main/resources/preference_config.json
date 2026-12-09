@@ -1,0 +1,72 @@
+{
+  "configs": [
+    {
+      "title": "模组更新中心",
+      "config": "config.json",
+      "preferences": [
+        {
+          "type": "button",
+          "title": "打开模组更新中心",
+          "summary": "查看已安装模组、检查 GitHub 更新并一键安装",
+          "arrow_type": "arrow",
+          "on_click": "dev.saltupdater.ConfigActions.openUpdateCenter"
+        },
+        {
+          "type": "button",
+          "title": "打开插件市场",
+          "summary": "同时浏览 GitHub 与 Steam 创意工坊，按来源分组搜索",
+          "arrow_type": "arrow",
+          "on_click": "dev.saltupdater.ConfigActions.openMarket"
+        },
+        {
+          "type": "button",
+          "title": "打开更新中心设置",
+          "summary": "自动检查、备份、Token、代理、标题栏图标等全部设置都在这一个窗口里",
+          "arrow_type": "arrow",
+          "on_click": "dev.saltupdater.ConfigActions.openSettings"
+        },
+        {
+          "type": "button",
+          "title": "立即检查全部更新",
+          "summary": "打开窗口并立即检查所有已设置仓库的模组",
+          "arrow_type": "none",
+          "on_click": "dev.saltupdater.ConfigActions.checkAll"
+        },
+        {
+          "type": "button",
+          "title": "清理全部备份",
+          "summary": "删除插件数据目录中已经保存的所有安装备份",
+          "arrow_type": "none",
+          "on_click": "dev.saltupdater.ConfigActions.clearBackups"
+        }
+      ]
+    },
+    {
+      "title": "帮助与日志",
+      "config": "config.json",
+      "preferences": [
+        {
+          "type": "button",
+          "title": "如何获取 GitHub Token",
+          "summary": "匿名 GitHub API 限额 60 次/小时；Token 可提高到 5000 次/小时",
+          "arrow_type": "link",
+          "on_click": "dev.saltupdater.ConfigActions.showTokenGuide"
+        },
+        {
+          "type": "button",
+          "title": "打开日志目录",
+          "summary": "下载、安装、市场搜索或 GitHub 请求失败时查看详情",
+          "arrow_type": "none",
+          "on_click": "dev.saltupdater.ConfigActions.openLogs"
+        },
+        {
+          "type": "button",
+          "title": "打开项目主页",
+          "summary": "查看 README、问题反馈与最新 Release",
+          "arrow_type": "link",
+          "on_click": "dev.saltupdater.ConfigActions.openProject"
+        }
+      ]
+    }
+  ]
+}

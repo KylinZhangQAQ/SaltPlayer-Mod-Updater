@@ -1,0 +1,437 @@
+package dev.saltupdater.core;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.ConnectException;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.SocketTimeoutException;
+import java.net.URI;
+import java.net.URL;
+import java.net.URLConnection;
+import java.net.URLEncoder;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import javax.net.ssl.SSLException;
+
+/** GitHub REST client implemented on java.base only. */
+public final class GitHubClient {
+    private static final String USER_AGENT = "SaltPlayer-ModUpdater/1.0";
+    private static final int CONNECT_TIMEOUT_MS = 15_000;
+    private static final int READ_TIMEOUT_MS = 30_000;
+    private static final int MAX_BODY = 4 * 1024 * 1024;
+
+    private final Settings settings;
+
+    public GitHubClient(Settings settings) {
+        this.settings = settings;
+    }
+
+    public List<GitHubRepoItem> searchTopic(String query, int page) throws UpdateError {
+        // The public topic page includes forked repositories; the search API
+        // excludes forks unless fork:true is explicit.
+        StringBuilder q = new StringBuilder("topic:salt-player-plugins fork:true");
+        if (query != null && !query.isBlank()) {
+            q.append(' ').append(query.trim());
+        }
+        String url = "https://api.github.com/search/repositories?q="
+                + URLEncoder.encode(q.toString(), StandardCharsets.UTF_8)
+                + "&sort=updated&order=desc&per_page=100&page=" + Math.max(1, page);
+        String body = get(url, true);
+        try {
+            Map<String, Object> root = Json.parseObject(body);
+            List<GitHubRepoItem> result = new ArrayList<>();
+            for (Object entry : Json.list(root.get("items"))) {
+                Map<String, Object> map = Json.map(entry);
+                String fullName = Json.string(map.get("full_name"), "");
+                if (fullName.isBlank() || !fullName.contains("/")) {
+                    continue;
+                }
+                String owner = fullName.substring(0, fullName.indexOf('/'));
+                String name = fullName.substring(fullName.indexOf('/') + 1);
+                String htmlUrl = Json.string(map.get("html_url"),
+                        "https://github.com/" + fullName);
+                result.add(new GitHubRepoItem(
+                        owner,
+                        name,
+                        fullName,
+                        Json.string(map.get("description"), ""),
+                        Json.integer(map.get("stargazers_count"), 0),
+                        Json.string(map.get("updated_at"), ""),
+                        htmlUrl,
+                        Json.string(Json.get(map, "owner", "avatar_url"), ""),
+                        new RepoStore.GitHubRepo(owner, name)
+                ));
+            }
+            return result;
+        } catch (RuntimeException failure) {
+            throw UpdateError.http("GH-SEARCH", "GitHub 仓库搜索结果无法解析",
+                    "稍后重试，或直接打开 GitHub topic 页面。", 200, failure.toString());
+        }
+    }
+
+    public List<ReleaseInfo> releases(RepoStore.GitHubRepo repo, int limit) throws UpdateError {
+        int pageSize = Math.max(1, Math.min(100, limit));
+        String url = repo.apiUrl() + "/releases?per_page=" + pageSize;
+        String body = get(url, true);
+        Object parsed;
+        try {
+            parsed = Json.parse(body);
+        } catch (RuntimeException failure) {
+            throw UpdateError.http("GH-JSON", "GitHub 返回的数据无法解析", "稍后重试，或打开发布页手动检查。",
+                    200, failure.toString());
+        }
+        if (!(parsed instanceof List<?> list)) {
+            throw UpdateError.http("GH-JSON", "GitHub 返回的数据格式异常", "稍后重试，或打开发布页手动检查。",
+                    200, body);
+        }
+        List<ReleaseInfo> releases = new ArrayList<>();
+        List<String> skipped = new ArrayList<>();
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> map)) {
+                continue;
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> releaseMap = (Map<String, Object>) map;
+            if (Json.bool(releaseMap.get("draft"), false)) {
+                continue;
+            }
+            boolean prerelease = Json.bool(releaseMap.get("prerelease"), false);
+            if (prerelease && !settings.includePrerelease) {
+                continue;
+            }
+            ReleaseInfo release = parseRelease(releaseMap);
+            if (release.version() == null) {
+                String tag = Json.string(releaseMap.get("tag_name"), "?");
+                if (skipped.size() < 5) {
+                    skipped.add(tag);
+                }
+                continue;
+            }
+            releases.add(release);
+        }
+        if (releases.isEmpty()) {
+            String extra = skipped.isEmpty() ? "" : "（无法识别的标签: " + String.join(", ", skipped) + "）";
+            throw UpdateError.of("GH-NO-RELEASE",
+                    "仓库没有可用于比较的 Release" + extra,
+                    "确认仓库已发布 Release，标签支持 v1.2.3、名称-v1.2.3 这类格式；"
+                            + "也可以打开发布页手动下载。");
+        }
+        releases.sort((left, right) -> {
+            String l = left.publishedAt() == null ? "" : left.publishedAt();
+            String r = right.publishedAt() == null ? "" : right.publishedAt();
+            return r.compareTo(l);
+        });
+        return List.copyOf(releases);
+    }
+
+    public ReleaseInfo latestRelease(ModInfo mod, RepoStore.GitHubRepo repo) throws UpdateError {
+        return newestByPublished(releases(repo, 100));
+    }
+
+    public AssetInfo selectAsset(ReleaseInfo release, ModInfo mod) throws UpdateError {
+        List<AssetInfo> candidates = release.assets().stream()
+                .filter(asset -> {
+                    String name = asset.name().toLowerCase(Locale.ROOT);
+                    return name.endsWith(".spmod") || name.endsWith(".zip");
+                })
+                .toList();
+        if (candidates.isEmpty()) {
+            throw UpdateError.of("GH-ASSET-MISSING",
+                    "Release（" + release.displayVersion() + "）没有 .spmod 或可安装的 .zip 安装包",
+                    "如果只有源码压缩包，它不能直接安装；请打开发布页查看，或让作者补充插件包资产。");
+        }
+        String id = mod.id.toLowerCase(Locale.ROOT);
+        String version = release.displayVersion().toLowerCase(Locale.ROOT);
+        String name = mod.displayName().toLowerCase(Locale.ROOT).replace(' ', '-');
+        return candidates.stream()
+                .max(Comparator.comparingInt(asset -> {
+                    String lower = asset.name().toLowerCase(Locale.ROOT);
+                    int packageBonus = lower.endsWith(".spmod") ? 500 : 0;
+                    return packageBonus + score(lower, id, version, name);
+                }))
+                .orElse(candidates.get(0));
+    }
+
+    public static boolean isPackageAsset(String name) {
+        String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".spmod") || lower.endsWith(".zip");
+    }
+
+    private static int score(String asset, String id, String version, String modName) {
+        int score = 0;
+        if (asset.contains(id)) {
+            score += 120;
+        }
+        if (asset.contains(version)) {
+            score += 80;
+        }
+        if (!modName.isBlank() && asset.contains(modName)) {
+            score += 40;
+        }
+        if (asset.contains("win") || asset.contains("windows")) {
+            score += 10;
+        }
+        if (asset.contains("source") || asset.contains("src")) {
+            score -= 200;
+        }
+        if (asset.contains("debug") || asset.contains("javadoc") || asset.contains("sources")) {
+            score -= 100;
+        }
+        return score;
+    }
+
+    /** Picks the release published most recently; tag numbers can be non-monotonic. */
+    public static ReleaseInfo newestByPublished(List<ReleaseInfo> releases) {
+        ReleaseInfo best = null;
+        for (ReleaseInfo candidate : releases) {
+            if (best == null || isPublishedAfter(candidate, best)) {
+                best = candidate;
+            }
+        }
+        return best;
+    }
+
+    private static boolean isPublishedAfter(ReleaseInfo candidate, ReleaseInfo current) {
+        String left = candidate.publishedAt();
+        String right = current.publishedAt();
+        if (left == null || left.isBlank()) {
+            return false;
+        }
+        if (right == null || right.isBlank()) {
+            return true;
+        }
+        return left.compareTo(right) > 0;
+    }
+
+    private ReleaseInfo parseRelease(Map<String, Object> map) {
+        String tag = Json.string(map.get("tag_name"), "");
+        Version version = Version.parseTag(tag);
+        List<AssetInfo> assets = new ArrayList<>();
+        Object assetsValue = map.get("assets");
+        if (assetsValue instanceof List<?> list) {
+            for (Object item : list) {
+                if (!(item instanceof Map<?, ?> assetMap)) {
+                    continue;
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> asset = (Map<String, Object>) assetMap;
+                String name = Json.string(asset.get("name"), "");
+                String url = Json.string(asset.get("browser_download_url"), "");
+                if (name.isBlank() || url.isBlank()) {
+                    continue;
+                }
+                assets.add(new AssetInfo(
+                        name,
+                        url,
+                        Json.number(asset.get("size"), -1),
+                        Json.string(asset.get("content_type"), ""),
+                        Json.string(asset.get("digest"), "")
+                ));
+            }
+        }
+        return new ReleaseInfo(
+                tag,
+                Json.string(map.get("name"), ""),
+                Json.string(map.get("body"), ""),
+                Json.string(map.get("html_url"), ""),
+                Json.bool(map.get("prerelease"), false),
+                Json.string(map.get("published_at"), ""),
+                version,
+                List.copyOf(assets)
+        );
+    }
+
+    /**
+     * Reads the repository README as plain text.  GitHub returns the content
+     * base64 encoded for small files; oversized/unavailable READMEs simply
+     * surface as an {@link UpdateError} so callers can hide the block.
+     */
+    public String readme(String owner, String name, int maxChars) throws UpdateError {
+        String url = "https://api.github.com/repos/" + encode(owner) + "/" + encode(name) + "/readme";
+        String body = get(url, true);
+        Map<String, Object> map;
+        try {
+            map = Json.parseObject(body);
+        } catch (Exception failure) {
+            throw UpdateError.http("GH-JSON", "README 无法解析", "稍后重试，或打开仓库主页查看。", 200, body);
+        }
+        String content = Json.string(map.get("content"), "");
+        String encoding = Json.string(map.get("encoding"), "");
+        String text;
+        if (!content.isBlank() && "base64".equalsIgnoreCase(encoding)) {
+            try {
+                String normalized = content.replaceAll("\\s", "");
+                text = new String(java.util.Base64.getDecoder().decode(normalized),
+                        java.nio.charset.StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException failure) {
+                throw UpdateError.http("GH-README", "README 内容解码失败", "稍后重试，或打开仓库主页查看。", 200, "");
+            }
+        } else {
+            text = Json.string(map.get("content"), "");
+        }
+        text = text == null ? "" : text.replace("\r\n", "\n").trim();
+        if (maxChars > 0 && text.length() > maxChars) {
+            text = text.substring(0, maxChars) + "\n…（已截断）";
+        }
+        return text;
+    }
+
+    private String get(String url, boolean api) throws UpdateError {
+        String current = url;
+        for (int redirect = 0; redirect < 6; redirect++) {
+            HttpURLConnection connection = null;
+            try {
+                connection = open(current);
+                connection.setRequestMethod("GET");
+                connection.setRequestProperty("Accept", "application/vnd.github+json");
+                connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28");
+                connection.setRequestProperty("User-Agent", USER_AGENT);
+                connection.setRequestProperty("Accept-Encoding", "identity");
+                if (api && !settings.githubToken.isBlank() && isGitHubHost(current)) {
+                    connection.setRequestProperty("Authorization", "Bearer " + settings.githubToken.trim());
+                }
+                int status = connection.getResponseCode();
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    String location = connection.getHeaderField("Location");
+                    if (location == null || location.isBlank()) {
+                        throw UpdateError.http("GH-REDIRECT", "GitHub 返回了缺少地址的跳转", "稍后重试。", status, "");
+                    }
+                    current = URI.create(current).resolve(location).toString();
+                    continue;
+                }
+                String body = readBody(connection, status);
+                if (status >= 200 && status < 300) {
+                    return body;
+                }
+                throw mapHttpError(status, body, connection);
+            } catch (UpdateError error) {
+                throw error;
+            } catch (IOException failure) {
+                throw mapIoError(failure);
+            } finally {
+                if (connection != null) {
+                    connection.disconnect();
+                }
+            }
+        }
+        throw UpdateError.of("GH-REDIRECT", "GitHub 跳转次数过多", "检查网络代理设置，或打开发布页手动下载。");
+    }
+
+    private HttpURLConnection open(String url) throws IOException, UpdateError {
+        URL target = URI.create(url).toURL();
+        Proxy proxy = proxy();
+        URLConnection connection = proxy == null ? target.openConnection() : target.openConnection(proxy);
+        if (!(connection instanceof HttpURLConnection http)) {
+            throw new IOException("Unsupported URL: " + url);
+        }
+        http.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        http.setReadTimeout(READ_TIMEOUT_MS);
+        http.setInstanceFollowRedirects(false);
+        http.setUseCaches(false);
+        return http;
+    }
+
+    private Proxy proxy() throws UpdateError {
+        return ProxySupport.resolve(settings.proxy);
+    }
+
+    private String readBody(HttpURLConnection connection, int status) throws IOException {
+        InputStream input = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+        if (input == null) {
+            return "";
+        }
+        try (InputStream stream = input) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = stream.read(buffer)) >= 0) {
+                if (output.size() + count > MAX_BODY) {
+                    throw new IOException("response larger than " + MAX_BODY + " bytes");
+                }
+                output.write(buffer, 0, count);
+            }
+            return output.toString(StandardCharsets.UTF_8);
+        }
+    }
+
+    private UpdateError mapHttpError(int status, String body, HttpURLConnection connection) {
+        String remaining = connection.getHeaderField("X-RateLimit-Remaining");
+        String reset = connection.getHeaderField("X-RateLimit-Reset");
+        if ((status == 403 || status == 429) && "0".equals(remaining)) {
+            String resetText = "";
+            try {
+                long epoch = Long.parseLong(reset);
+                resetText = DateTimeFormatter.ofPattern("HH:mm")
+                        .withZone(ZoneId.systemDefault())
+                        .format(Instant.ofEpochSecond(epoch));
+            } catch (Exception ignored) {
+                // Keep empty.
+            }
+            return UpdateError.http("GH-403-RATE",
+                    "GitHub API 请求次数已用完" + (resetText.isBlank() ? "" : "，约 " + resetText + " 恢复"),
+                    "在设置里填写 GitHub Token 可以提高限额（匿名 60 次/小时），或稍后重试。",
+                    status, body);
+        }
+        return switch (status) {
+            case 401 -> UpdateError.http("GH-401", "GitHub Token 无效或已过期",
+                    "到 GitHub → Settings → Developer settings → Personal access tokens 重新生成，并只勾选 public_repo。",
+                    status, body);
+            case 403 -> UpdateError.http("GH-403", "GitHub 拒绝了这次请求（HTTP 403）",
+                    "如果是私有仓库，请在设置里填写有权限的 Token；也可能是网络/代理被 GitHub 限制。", status, body);
+            case 404 -> UpdateError.http("GH-404", "仓库或 Release 不存在（HTTP 404）",
+                    "检查仓库地址是否正确、仓库是否公开；如果仓库改名，请更新仓库地址。", status, body);
+            case 422 -> UpdateError.http("GH-422", "GitHub 无法处理这次请求（HTTP 422）",
+                    "检查仓库地址和 Token 权限。", status, body);
+            default -> status >= 500
+                    ? UpdateError.http("GH-5XX", "GitHub 服务器暂时不可用（HTTP " + status + "）",
+                    "稍后重试；这类错误通常是 GitHub 侧临时故障。", status, body)
+                    : UpdateError.http("GH-HTTP", "GitHub 返回 HTTP " + status,
+                    "稍后重试，或打开发布页手动检查。", status, body);
+        };
+    }
+
+    private UpdateError mapIoError(IOException failure) {
+        ProxySupport.clearCache();
+        String proxyHint = settings.proxy == null || settings.proxy.isBlank()
+                ? "检查系统网络/DNS；如果 GitHub 被屏蔽，可在设置里填写代理。"
+                : "检查代理 " + settings.proxy + " 是否正在运行、端口是否正确。";
+        if (failure instanceof UnknownHostException) {
+            return UpdateError.of("NET-DNS", "无法解析 GitHub 域名", proxyHint, failure);
+        }
+        if (failure instanceof ConnectException) {
+            return UpdateError.of("NET-CONNECT", "无法连接 GitHub", proxyHint, failure);
+        }
+        if (failure instanceof SocketTimeoutException) {
+            return UpdateError.of("NET-TIMEOUT", "连接 GitHub 超时", proxyHint, failure);
+        }
+        if (failure instanceof SSLException) {
+            return UpdateError.of("NET-TLS", "与 GitHub 建立安全连接失败",
+                    "检查系统时间是否正确、代理是否支持 HTTPS；关闭抓包/证书替换软件后重试。", failure);
+        }
+        return UpdateError.of("NET-IO", "网络请求失败: " + failure.getMessage(), proxyHint, failure);
+    }
+
+    private static boolean isGitHubHost(String url) {
+        try {
+            String host = URI.create(url).getHost();
+            return host != null && (host.equals("api.github.com") || host.endsWith(".github.com"));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static String encode(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8);
+    }
+}

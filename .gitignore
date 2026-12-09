@@ -1,0 +1,15 @@
+build/
+dist/
+backup/
+tmp/
+publish/
+.gradle/
+.idea/
+.vscode/
+*.iml
+.env
+.env.*
+*.log
+*.spmod
+restart-dsh.*
+ANTIGRAVITY_WORKLOG.md
