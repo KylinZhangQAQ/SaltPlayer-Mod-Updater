@@ -27,6 +27,9 @@ public final class ReleaseNotesView extends JTextPane {
         setBorder(null);
         setFont(theme.body14);
         setForeground(theme.textBody);
+        if (getCaret() instanceof javax.swing.text.DefaultCaret caret) {
+            caret.setUpdatePolicy(javax.swing.text.DefaultCaret.NEVER_UPDATE);
+        }
         addHyperlinkListener(event -> {
             if (event.getEventType() == HyperlinkEvent.EventType.ACTIVATED
                     && event.getURL() != null) {
@@ -56,16 +59,20 @@ public final class ReleaseNotesView extends JTextPane {
     }
 
     public void setMarkdown(String text) {
+        setMarkdown(text, true);
+    }
+
+    public void setMarkdown(String text, boolean resetScroll) {
         this.raw = text == null ? "" : text;
-        rebuild();
+        rebuild(resetScroll);
     }
 
     /** Called after Theme font size/family changes. */
     public void refreshTheme() {
-        rebuild();
+        rebuild(false);
     }
 
-    private void rebuild() {
+    private void rebuild(boolean resetScroll) {
         StyledDocument document = getStyledDocument();
         try {
             document.remove(0, document.getLength());
@@ -118,7 +125,14 @@ public final class ReleaseNotesView extends JTextPane {
         } catch (BadLocationException ignored) {
             // The document is rebuilt on the EDT.
         }
-        SwingUtilities.invokeLater(() -> setCaretPosition(0));
+        if (resetScroll) {
+            SwingUtilities.invokeLater(() -> {
+                java.awt.Container parent = getParent();
+                if (parent instanceof javax.swing.JViewport viewport) {
+                    viewport.setViewPosition(new java.awt.Point(0, 0));
+                }
+            });
+        }
     }
 
     private void insertRich(StyledDocument document, String text, SimpleAttributeSet base)

@@ -235,6 +235,9 @@ public final class Theme {
         if (component instanceof ReleaseNotesView releaseNotes) {
             releaseNotes.refreshTheme();
         }
+        if (component instanceof MarkdownView markdownView) {
+            markdownView.rebuildForTheme();
+        }
         component.invalidate();
         if (component instanceof java.awt.Container container) {
             for (java.awt.Component child : container.getComponents()) {

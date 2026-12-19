@@ -40,7 +40,7 @@ public class ScrollablePanel extends JPanel implements Scrollable {
 
     @Override
     public int getScrollableUnitIncrement(Rectangle visibleRect, int orientation, int direction) {
-        return 24;
+        return Math.max(16, Math.min(44, ScrollSpec.unitIncrement() / 3));
     }
 
     @Override

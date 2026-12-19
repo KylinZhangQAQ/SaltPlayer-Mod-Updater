@@ -75,6 +75,7 @@ public final class FontPicker extends JComponent {
         });
         JScrollPane scroll = new JScrollPane(list);
         ModernScrollBarUI.apply(scroll, theme);
+        SmoothScrollController.install(scroll);
         scroll.setBorder(BorderFactory.createLineBorder(theme.border));
         scroll.setPreferredSize(new Dimension(310, 300));
         JPopupMenu menu = new JPopupMenu();

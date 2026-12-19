@@ -62,6 +62,7 @@ public final class MarketPanel extends JPanel {
     private final GitHubClient github;
     private final SteamWorkshopClient steam;
     private final ImageCache images;
+    private final boolean ownsImages;
     private final SearchField search;
     private final JPanel results = new JPanel();
     private final ScrollablePanel detail = new ScrollablePanel();
@@ -102,14 +103,29 @@ public final class MarketPanel extends JPanel {
     private SteamItem selectedSteam;
     private boolean searching;
     private boolean detailResizeScheduled;
+    private JScrollPane detailScroll;
     private RoundedPanel readmeCard;
-    private JScrollPane readmeScroll;
+    private MarkdownView readmePreviewView;
+    private FlatButton openFullReadmeButton;
+    private MarkdownDocument currentFullReadmeDoc;
+    private final java.util.Map<String, String> readmeCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<String, ReadmeReaderWindow> openReaders = new java.util.concurrent.ConcurrentHashMap<>();
     private SplitInstallButton githubInstallButton;
     private final java.util.function.Consumer<Boolean> tabSwitch;
     private final TabStrip tabStrip;
 
     public MarketPanel(UpdateService service, Theme theme, InstallHandler installHandler,
                        java.util.function.Consumer<Boolean> tabSwitch) {
+        this(service, theme, new ImageCache(service.settings(), theme), true, installHandler, tabSwitch);
+    }
+
+    public MarketPanel(UpdateService service, Theme theme, ImageCache sharedImages,
+                       InstallHandler installHandler, java.util.function.Consumer<Boolean> tabSwitch) {
+        this(service, theme, sharedImages, false, installHandler, tabSwitch);
+    }
+
+    private MarketPanel(UpdateService service, Theme theme, ImageCache images, boolean ownsImages,
+                        InstallHandler installHandler, java.util.function.Consumer<Boolean> tabSwitch) {
         this.service = service;
         this.theme = theme;
         this.installHandler = installHandler;
@@ -118,7 +134,8 @@ public final class MarketPanel extends JPanel {
         this.tabStrip.setSelected(false);
         this.github = new GitHubClient(service.settings());
         this.steam = new SteamWorkshopClient(service.settings());
-        this.images = new ImageCache(service.settings(), theme);
+        this.images = images;
+        this.ownsImages = ownsImages;
         this.search = new SearchField(theme, "搜索插件名称、作者、功能介绍...");
         setLayout(new BorderLayout());
         setOpaque(false);
@@ -464,9 +481,12 @@ public final class MarketPanel extends JPanel {
         results.setLayout(new BoxLayout(results, BoxLayout.Y_AXIS));
         results.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 0));
         JScrollPane scroll = new JScrollPane(results);
-        scroll.getViewport().setScrollMode(javax.swing.JViewport.SIMPLE_SCROLL_MODE);
         ModernScrollBarUI.apply(scroll, theme);
+        scroll.getViewport().setOpaque(true);
+        scroll.getViewport().setBackground(theme.surfaceStrong);
+        scroll.getViewport().setScrollMode(javax.swing.JViewport.BLIT_SCROLL_MODE);
         ScrollSpec.apply(scroll);
+        SmoothScrollController.install(scroll, SmoothScrollController.Profile.LIST);
         scroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
         resultsScroll = scroll;
         return scroll;
@@ -492,11 +512,18 @@ public final class MarketPanel extends JPanel {
         leftHolder.setBorder(BorderFactory.createEmptyBorder(2, 2, 2, 2));
         leftHolder.add(leftCard, BorderLayout.CENTER);
 
-        detail.setOpaque(false);
+        detail.setOpaque(true);
+        detail.setBackground(theme.surfaceStrong);
         detail.setLayout(new BoxLayout(detail, BoxLayout.Y_AXIS));
         detail.setBorder(BorderFactory.createEmptyBorder(14, 14, 16, 10));
-        JScrollPane detailScroll = new JScrollPane(detail);
+        detailScroll = new JScrollPane(detail);
         ModernScrollBarUI.apply(detailScroll, theme);
+        detailScroll.getViewport().setOpaque(true);
+        detailScroll.getViewport().setBackground(theme.surfaceStrong);
+        detailScroll.getViewport().setScrollMode(javax.swing.JViewport.BLIT_SCROLL_MODE);
+        detailScroll.getVerticalScrollBar().setUnitIncrement(
+                Math.max(16, Math.min(44, ScrollSpec.unitIncrement() / 3)));
+        SmoothScrollController.install(detailScroll, SmoothScrollController.Profile.PREVIEW);
         detailScroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
         detailScroll.getViewport().addComponentListener(new java.awt.event.ComponentAdapter() {
             @Override
@@ -571,19 +598,6 @@ public final class MarketPanel extends JPanel {
         if (width <= 0) {
             return;
         }
-        int viewportHeight = detail.getParent() == null ? 0 : detail.getParent().getHeight();
-        int otherHeight = 0;
-        for (Component child : detail.getComponents()) {
-            if (child == readmeCard) {
-                continue;
-            }
-            otherHeight += Math.max(1, child.getPreferredSize().height);
-        }
-        int readmeHeight = Math.max(150, viewportHeight - otherHeight - 20);
-        if (readmeScroll != null) {
-            readmeScroll.setPreferredSize(new Dimension(0, Math.max(320, readmeHeight)));
-            readmeScroll.setMinimumSize(new Dimension(0, 200));
-        }
         for (Component child : detail.getComponents()) {
             Dimension pref = child.getPreferredSize();
             int maxHeight = child == readmeCard ? Integer.MAX_VALUE : Math.max(1, pref.height);
@@ -591,10 +605,17 @@ public final class MarketPanel extends JPanel {
         }
         detail.revalidate();
     }
+
     private void selectGithub(GitHubRepoItem item) {
+        if (item == null) {
+            return;
+        }
+        boolean same = selectedGithub != null && selectedGithub.fullName().equalsIgnoreCase(item.fullName());
         selectedGithub = item;
         selectedSteam = null;
-        showGithubDetail(item);
+        if (!same) {
+            showGithubDetail(item, true);
+        }
         for (java.util.Map.Entry<GitHubRepoItem, MarketRowPanel> entry : githubRows.entrySet()) {
             entry.getValue().setSelectedRow(entry.getKey() == item);
         }
@@ -604,9 +625,16 @@ public final class MarketPanel extends JPanel {
     }
 
     private void selectSteam(SteamItem item) {
+        if (item == null) {
+            return;
+        }
+        boolean same = selectedSteam != null && selectedSteam.id().equals(item.id());
         selectedSteam = item;
         selectedGithub = null;
-        showSteamDetail(item);
+        if (!same) {
+            showSteamDetail(item);
+            resetDetailScroll();
+        }
         for (java.util.Map.Entry<SteamItem, MarketRowPanel> entry : steamRows.entrySet()) {
             entry.getValue().setSelectedRow(entry.getKey() == item);
         }
@@ -615,7 +643,17 @@ public final class MarketPanel extends JPanel {
         }
     }
 
+    private void resetDetailScroll() {
+        if (detailScroll != null) {
+            SwingUtilities.invokeLater(() -> SmoothScrollController.jumpTo(detailScroll, 0));
+        }
+    }
+
     private void showGithubDetail(GitHubRepoItem item) {
+        showGithubDetail(item, true);
+    }
+
+    private void showGithubDetail(GitHubRepoItem item, boolean resetScroll) {
         if (closed.get()) {
             return;
         }
@@ -713,60 +751,137 @@ public final class MarketPanel extends JPanel {
         detail.add(Box.createVerticalStrut(12));
 
         final int token = ++detailRequest;
-        ReleaseNotesView readme = new ReleaseNotesView(theme);
-        readme.setMarkdown("正在读取仓库 README...");
-        readmeScroll = new JScrollPane(readme);
-        ModernScrollBarUI.apply(readmeScroll, theme);
-        readmeScroll.setBorder(BorderFactory.createEmptyBorder());
-        readmeScroll.setPreferredSize(new Dimension(0, 320));
-        readmeScroll.setMinimumSize(new Dimension(0, 200));
-        readmeScroll.setMaximumSize(new Dimension(Integer.MAX_VALUE, Integer.MAX_VALUE));
-        readmeScroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+        currentFullReadmeDoc = null;
+        readmePreviewView = new MarkdownView(theme, images, true);
+        readmePreviewView.setStatusMessage("正在读取仓库 README...");
+        readmePreviewView.setRepoDocClickHandler(target -> openFullReadmeReader(item, target));
 
         SectionTitle readmeTitle = new SectionTitle("README", UiUtil.sectionIcon(theme, true));
         readmeTitle.setIconTextGap(6);
         readmeTitle.setFont(theme.smallBold);
         readmeTitle.setTextColor(theme.textFaint);
+
+        openFullReadmeButton = new FlatButton("查看完整 README", theme, FlatButton.Variant.SECONDARY);
+        openFullReadmeButton.setFont(theme.small);
+        openFullReadmeButton.setPreferredSize(new Dimension(126, 28));
+        openFullReadmeButton.setEnabled(false);
+        openFullReadmeButton.addActionListener(event -> openFullReadmeReader(item));
+
         JPanel readmeHeader = new JPanel(new java.awt.BorderLayout(8, 0));
         readmeHeader.setOpaque(false);
-        readmeHeader.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 0));
+        readmeHeader.setBorder(BorderFactory.createEmptyBorder(0, 0, 4, 0));
         readmeHeader.add(readmeTitle, java.awt.BorderLayout.WEST);
+        readmeHeader.add(openFullReadmeButton, java.awt.BorderLayout.EAST);
+
+        JPanel readmeFooter = new JPanel(new java.awt.BorderLayout(8, 0));
+        readmeFooter.setOpaque(false);
+        readmeFooter.setBorder(BorderFactory.createEmptyBorder(8, 0, 0, 0));
+        readmeFooter.setVisible(false);
+        JLabel moreHint = new JLabel("当前为预览模式，完整内容（含目录、表格与图片）请在独立阅读器中查看");
+        moreHint.setFont(theme.small);
+        moreHint.setForeground(theme.textFaint);
+        FlatButton expandBtn = new FlatButton("展开完整阅读 →", theme, FlatButton.Variant.PRIMARY);
+        expandBtn.setFont(theme.small);
+        expandBtn.setPreferredSize(new Dimension(122, 28));
+        expandBtn.addActionListener(event -> openFullReadmeReader(item));
+        readmeFooter.add(moreHint, java.awt.BorderLayout.CENTER);
+        readmeFooter.add(expandBtn, java.awt.BorderLayout.EAST);
+
         readmeCard = new RoundedPanel(12, theme.surface, theme.border);
         readmeCard.setLayout(new java.awt.BorderLayout(0, 6));
-        readmeCard.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
+        readmeCard.setBorder(BorderFactory.createEmptyBorder(10, 12, 12, 12));
         readmeCard.setAlignmentX(Component.LEFT_ALIGNMENT);
         readmeCard.setMaximumSize(new Dimension(Integer.MAX_VALUE, Integer.MAX_VALUE));
         readmeCard.add(readmeHeader, java.awt.BorderLayout.NORTH);
-        readmeCard.add(readmeScroll, java.awt.BorderLayout.CENTER);
+        readmeCard.add(readmePreviewView, java.awt.BorderLayout.CENTER);
+        readmeCard.add(readmeFooter, java.awt.BorderLayout.SOUTH);
         detail.add(readmeCard);
 
-        if (closed.get()) {
-            return;
-        }
-        try {
-            CompletableFuture.supplyAsync(() -> {
-                try {
-                    return github.readme(item.owner(), item.name(), 16000);
-                } catch (Throwable failure) {
-                    return "";
-                }
-            }, pool).whenComplete((text, failure) -> SwingUtilities.invokeLater(() -> {
-                if (closed.get() || token != detailRequest) {
-                    return;
-                }
-                if (text == null || text.isBlank()) {
-                    readme.setMarkdown("这个仓库没有可读取的 README，或读取被 GitHub 限流。\n可以点上方「打开仓库」在浏览器查看。");
-                } else {
-                    readme.setMarkdown(text);
-                }
-                readme.setCaretPosition(0);
-            }));
-        } catch (java.util.concurrent.RejectedExecutionException ignored) {
-            // Panel closed while the detail was being built.
+        String cacheKey = item.fullName().toLowerCase(Locale.ROOT);
+        String cachedText = readmeCache.get(cacheKey);
+        if (cachedText != null) {
+            applyReadmeToPreview(item, cachedText, readmePreviewView, openFullReadmeButton, readmeFooter);
+        } else if (!closed.get()) {
+            try {
+                CompletableFuture.supplyAsync(() -> {
+                    try {
+                        // Fetch complete README (no 16k truncation) for full reader + preview.
+                        return github.readme(item.owner(), item.name(), 0);
+                    } catch (Throwable failure) {
+                        return "";
+                    }
+                }, pool).whenComplete((text, failure) -> SwingUtilities.invokeLater(() -> {
+                    if (closed.get() || token != detailRequest) {
+                        return;
+                    }
+                    String normalized = text == null ? "" : text;
+                    if (!normalized.isBlank()) {
+                        readmeCache.put(cacheKey, normalized);
+                    }
+                    applyReadmeToPreview(item, normalized, readmePreviewView, openFullReadmeButton, readmeFooter);
+                }));
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                // Panel closed while the detail was being built.
+            }
         }
 
+        if (resetScroll) {
+            resetDetailScroll();
+        }
         detail.revalidate();
         detail.repaint();
+    }
+
+    private void applyReadmeToPreview(GitHubRepoItem item, String text, MarkdownView preview,
+                                      FlatButton fullBtn, JPanel footer) {
+        if (text == null || text.isBlank()) {
+            currentFullReadmeDoc = null;
+            preview.setStatusMessage("这个仓库没有可读取的 README，或读取被 GitHub 限流。\n可以点上方「打开仓库」在浏览器查看。");
+            fullBtn.setEnabled(false);
+            footer.setVisible(false);
+        } else {
+            MarkdownDocument fullDoc = MarkdownDocument.parse(text);
+            currentFullReadmeDoc = fullDoc;
+            MarkdownDocument.Preview slice = fullDoc.preview(10, 2000);
+            preview.setDocument(slice.document(), item.htmlUrl());
+            fullBtn.setEnabled(true);
+            footer.setVisible(slice.truncated());
+        }
+        scheduleDetailWidth();
+    }
+
+    private void openFullReadmeReader(GitHubRepoItem item) {
+        openFullReadmeReader(item, null);
+    }
+
+    private void openFullReadmeReader(GitHubRepoItem item, MarkdownDocument.RepoDocTarget initialDoc) {
+        if (item == null || currentFullReadmeDoc == null) {
+            return;
+        }
+        String key = item.fullName().toLowerCase(Locale.ROOT);
+        ReadmeReaderWindow existing = openReaders.get(key);
+        if (existing != null && existing.isDisplayable()) {
+            existing.setVisible(true);
+            existing.toFront();
+            if (initialDoc != null) {
+                existing.openRepoDoc(initialDoc);
+            }
+            return;
+        }
+        java.awt.Window owner = SwingUtilities.getWindowAncestor(this);
+        ReadmeReaderWindow reader = new ReadmeReaderWindow(
+                owner, theme, images, service.settings(), item.name(), item.fullName(), item.htmlUrl(), currentFullReadmeDoc);
+        reader.addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosed(java.awt.event.WindowEvent e) {
+                openReaders.remove(key, reader);
+            }
+        });
+        openReaders.put(key, reader);
+        reader.setVisible(true);
+        if (initialDoc != null) {
+            reader.openRepoDoc(initialDoc);
+        }
     }
 
     private void loadReleaseMenu(GitHubRepoItem item) {
@@ -861,8 +976,13 @@ public final class MarketPanel extends JPanel {
         if (closed.get()) {
             return;
         }
+        if (readmePreviewView != null) {
+            readmePreviewView.clear();
+        }
         readmeCard = null;
-        readmeScroll = null;
+        readmePreviewView = null;
+        openFullReadmeButton = null;
+        currentFullReadmeDoc = null;
         githubInstallButton = null;
         detail.removeAll();
         JPanel head = new JPanel(new BorderLayout(12, 0));
@@ -962,10 +1082,29 @@ public final class MarketPanel extends JPanel {
 
     /** Refresh button: reset the filter, clear cached market data and reload both sources. */
     public void refreshThemeLayout() {
+        int savedScrollY = detailScroll != null ? detailScroll.getVerticalScrollBar().getValue() : 0;
+        if (detailScroll != null) {
+            detailScroll.getVerticalScrollBar().setUnitIncrement(
+                    Math.max(16, Math.min(44, ScrollSpec.unitIncrement() / 3)));
+        }
         if (selectedGithub != null) {
-            showGithubDetail(selectedGithub);
+            showGithubDetail(selectedGithub, false);
+            if (detailScroll != null && savedScrollY > 0) {
+                SwingUtilities.invokeLater(() -> {
+                    var bar = detailScroll.getVerticalScrollBar();
+                    int max = Math.max(0, bar.getMaximum() - bar.getVisibleAmount());
+                    bar.setValue(Math.min(max, savedScrollY));
+                });
+            }
         } else if (selectedSteam != null) {
             showSteamDetail(selectedSteam);
+            if (detailScroll != null && savedScrollY > 0) {
+                SwingUtilities.invokeLater(() -> {
+                    var bar = detailScroll.getVerticalScrollBar();
+                    int max = Math.max(0, bar.getMaximum() - bar.getVisibleAmount());
+                    bar.setValue(Math.min(max, savedScrollY));
+                });
+            }
         } else {
             detail.revalidate();
             detail.repaint();
@@ -1501,11 +1640,16 @@ public final class MarketPanel extends JPanel {
         return current != null && installed.release.version().compareTo(current) > 0;
     }
 
-    /** Rebuilds the selected market detail so its install button reflects new state. */
+    /** Updates install/update button state in-place without rebuilding or resetting README scroll. */
     public void installedStateChanged() {
-        if (selectedGithub != null) {
-            showGithubDetail(selectedGithub);
-        } else if (selectedSteam != null) {
+        if (selectedGithub != null && githubInstallButton != null) {
+            ModRow installed = installedRow(selectedGithub);
+            boolean canUpdate = canUpdate(installed);
+            githubInstallButton.setText(installed == null ? "安装" : canUpdate ? "更新" : "已安装");
+            githubInstallButton.setPrimaryEnabled(installed == null || canUpdate);
+            return;
+        }
+        if (selectedSteam != null) {
             showSteamDetail(selectedSteam);
         }
     }
@@ -1593,8 +1737,19 @@ public final class MarketPanel extends JPanel {
 
     public void close() {
         if (closed.compareAndSet(false, true)) {
+            for (ReadmeReaderWindow reader : openReaders.values()) {
+                if (reader != null && reader.isDisplayable()) {
+                    SwingUtilities.invokeLater(reader::dispose);
+                }
+            }
+            openReaders.clear();
+            if (readmePreviewView != null) {
+                readmePreviewView.clear();
+            }
             pool.shutdownNow();
-            images.close();
+            if (ownsImages && images != null) {
+                images.close();
+            }
         }
     }
 

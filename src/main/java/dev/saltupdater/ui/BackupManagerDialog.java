@@ -38,6 +38,7 @@ public final class BackupManagerDialog {
 
     public static void show(Window owner, Theme theme, UpdateService service) {
         JDialog dialog = new JDialog(owner, "恢复备份", JDialog.ModalityType.APPLICATION_MODAL);
+        AppWindowIcon.apply(dialog, theme);
         dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
         JPanel root = new JPanel(new BorderLayout(0, 12));
         root.setBackground(theme.background);
@@ -75,6 +76,7 @@ public final class BackupManagerDialog {
         }
         JScrollPane scroll = new JScrollPane(list);
         ModernScrollBarUI.apply(scroll, theme);
+        SmoothScrollController.install(scroll);
         scroll.setBorder(BorderFactory.createEmptyBorder());
         scroll.getViewport().setOpaque(false);
         scroll.setPreferredSize(new Dimension(680, 350));
@@ -209,6 +211,7 @@ public final class BackupManagerDialog {
 
     private static boolean confirm(Window owner, Theme theme, BackupEntry entry) {
         JDialog dialog = new JDialog(owner, "确认恢复", JDialog.ModalityType.APPLICATION_MODAL);
+        AppWindowIcon.apply(dialog, theme);
         dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
         JPanel root = new JPanel(new BorderLayout(0, 14));
         root.setBackground(theme.background);
@@ -252,6 +255,7 @@ public final class BackupManagerDialog {
 
     private static void info(Window owner, Theme theme, String title, String details) {
         JDialog dialog = new JDialog(owner, title, JDialog.ModalityType.APPLICATION_MODAL);
+        AppWindowIcon.apply(dialog, theme);
         dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
         JPanel root = new JPanel(new BorderLayout(0, 14));
         root.setBackground(theme.background);

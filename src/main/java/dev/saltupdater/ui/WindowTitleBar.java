@@ -31,6 +31,7 @@ public final class WindowTitleBar extends JPanel {
     public WindowTitleBar(JFrame window, Theme theme) {
         this.window = window;
         this.theme = theme;
+        AppWindowIcon.apply(window, theme);
         setLayout(new BorderLayout());
         setOpaque(false);
         setPreferredSize(new Dimension(0, 44));

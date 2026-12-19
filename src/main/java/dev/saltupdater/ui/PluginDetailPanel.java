@@ -52,6 +52,7 @@ public final class PluginDetailPanel extends JPanel {
     private final JLabel errorMessage = new JLabel();
     private final JLabel errorSuggestion = new JLabel();
     private final ChangelogPanel changelog;
+    private final boolean ownsImages;
     private ModRow row;
     private int avatarRequest;
 
@@ -59,9 +60,17 @@ public final class PluginDetailPanel extends JPanel {
                              Runnable updateAction, Runnable repoAction,
                              java.util.function.Consumer<dev.saltupdater.core.ModRow> openAction,
                              Runnable uninstallAction) {
+        this(theme, images, true, checkAction, updateAction, repoAction, openAction, uninstallAction);
+    }
+
+    public PluginDetailPanel(Theme theme, ImageCache images, boolean ownsImages, Runnable checkAction,
+                             Runnable updateAction, Runnable repoAction,
+                             java.util.function.Consumer<dev.saltupdater.core.ModRow> openAction,
+                             Runnable uninstallAction) {
         this.openAction = openAction;
         this.theme = theme;
         this.images = images;
+        this.ownsImages = ownsImages;
         setLayout(new java.awt.BorderLayout());
         setOpaque(false);
         setBorder(BorderFactory.createEmptyBorder(2, 2, 2, 2));
@@ -224,13 +233,18 @@ public final class PluginDetailPanel extends JPanel {
         addBodyRow(body, changelog, 14);
         changelog.setMaximumSize(new Dimension(Integer.MAX_VALUE, Integer.MAX_VALUE));
 
+        body.setOpaque(true);
+        body.setBackground(theme.surfaceStrong);
         JScrollPane scroll = new JScrollPane(body);
         ModernScrollBarUI.apply(scroll, theme);
         scroll.setBorder(BorderFactory.createEmptyBorder());
-        scroll.getViewport().setOpaque(false);
+        scroll.getViewport().setOpaque(true);
+        scroll.getViewport().setBackground(theme.surfaceStrong);
+        scroll.getViewport().setScrollMode(javax.swing.JViewport.BLIT_SCROLL_MODE);
         scroll.setOpaque(false);
         scroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
         ScrollSpec.apply(scroll);
+        SmoothScrollController.install(scroll, SmoothScrollController.Profile.PREVIEW);
         card.add(scroll, java.awt.BorderLayout.CENTER);
         add(card, java.awt.BorderLayout.CENTER);
 
@@ -296,7 +310,9 @@ public final class PluginDetailPanel extends JPanel {
     }
 
     public void close() {
-        images.close();
+        if (ownsImages && images != null) {
+            images.close();
+        }
     }
 
     public void setRow(ModRow row) {
@@ -694,7 +710,10 @@ public final class PluginDetailPanel extends JPanel {
         private final JLabel version = new JLabel("-");
         private final ReleaseNotesView notes;
         private final RoundedPanel inner;
+        private final JScrollPane notesScroll;
         private boolean expanded = true;
+        private String lastVersion = "";
+        private String lastText = null;
 
         ChangelogPanel(Theme theme) {
             notes = new ReleaseNotesView(theme);
@@ -733,19 +752,27 @@ public final class PluginDetailPanel extends JPanel {
             chevron.addMouseListener(toggle);
 
 
-            JScrollPane scroll = new JScrollPane(notes);
-            ModernScrollBarUI.apply(scroll, theme);
-            scroll.setBorder(BorderFactory.createEmptyBorder());
-            scroll.setPreferredSize(new Dimension(0, 190));
-            scroll.setMaximumSize(new Dimension(Integer.MAX_VALUE, Integer.MAX_VALUE));
-            scroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+            notes.setOpaque(true);
+            notes.setBackground(theme.logInner);
+            notesScroll = new JScrollPane(notes);
+            ModernScrollBarUI.apply(notesScroll, theme);
+            notesScroll.getViewport().setOpaque(true);
+            notesScroll.getViewport().setBackground(theme.logInner);
+            notesScroll.getViewport().setScrollMode(javax.swing.JViewport.BLIT_SCROLL_MODE);
+            notesScroll.getVerticalScrollBar().setUnitIncrement(
+                    Math.max(16, Math.min(44, ScrollSpec.unitIncrement() / 3)));
+            SmoothScrollController.install(notesScroll, SmoothScrollController.Profile.PREVIEW);
+            notesScroll.setBorder(BorderFactory.createEmptyBorder());
+            notesScroll.setPreferredSize(new Dimension(0, 190));
+            notesScroll.setMaximumSize(new Dimension(Integer.MAX_VALUE, Integer.MAX_VALUE));
+            notesScroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
 
             inner = new RoundedPanel(14, theme.logInner, theme.divider);
             inner.setLayout(new java.awt.BorderLayout());
             inner.setBorder(BorderFactory.createEmptyBorder(12, 14, 12, 14));
             inner.setAlignmentX(LEFT_ALIGNMENT);
             inner.setMaximumSize(new java.awt.Dimension(Integer.MAX_VALUE, Integer.MAX_VALUE));
-            inner.add(scroll, java.awt.BorderLayout.CENTER);
+            inner.add(notesScroll, java.awt.BorderLayout.CENTER);
 
             add(header);
             add(Box.createVerticalStrut(10));
@@ -753,9 +780,15 @@ public final class PluginDetailPanel extends JPanel {
         }
 
         void show(ReleaseInfo release, String text) {
-            version.setText(release == null ? "-" : "v" + release.displayVersion());
-            notes.setMarkdown(text == null ? "" : text);
-            notes.setCaretPosition(0);
+            String nextVersion = release == null ? "-" : "v" + release.displayVersion();
+            String nextText = text == null ? "" : text;
+            if (nextVersion.equals(lastVersion) && nextText.equals(lastText)) {
+                return;
+            }
+            lastVersion = nextVersion;
+            lastText = nextText;
+            version.setText(nextVersion);
+            notes.setMarkdown(nextText, true);
         }
 
         private void setExpanded(boolean value) {

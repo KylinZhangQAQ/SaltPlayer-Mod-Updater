@@ -17,23 +17,40 @@ public final class MarqueeAnimator {
     }
 
     static void register(MarqueeLabel label) {
+        if (label == null) {
+            return;
+        }
+        boolean hasAny;
         synchronized (LABELS) {
+            LABELS.removeIf(reference -> reference.get() == null);
+            boolean exists = false;
             for (WeakReference<MarqueeLabel> reference : LABELS) {
                 if (reference.get() == label) {
-                    return;
+                    exists = true;
+                    break;
                 }
             }
-            LABELS.add(new WeakReference<>(label));
+            if (!exists) {
+                LABELS.add(new WeakReference<>(label));
+            }
+            hasAny = !LABELS.isEmpty();
         }
-        ensureTimer();
+        if (active && hasAny) {
+            runOnEdt(MarqueeAnimator::ensureTimer);
+        }
     }
 
     static void unregister(MarqueeLabel label) {
+        boolean empty;
         synchronized (LABELS) {
             LABELS.removeIf(reference -> {
                 MarqueeLabel value = reference.get();
                 return value == null || value == label;
             });
+            empty = LABELS.isEmpty();
+        }
+        if (empty) {
+            runOnEdt(MarqueeAnimator::stopTimer);
         }
     }
 
@@ -41,9 +58,16 @@ public final class MarqueeAnimator {
         active = nextActive;
         lastTick = 0L;
         if (!active) {
-            stopTimer();
+            runOnEdt(MarqueeAnimator::stopTimer);
         } else {
-            ensureTimer();
+            boolean hasAny;
+            synchronized (LABELS) {
+                LABELS.removeIf(reference -> reference.get() == null);
+                hasAny = !LABELS.isEmpty();
+            }
+            if (hasAny) {
+                runOnEdt(MarqueeAnimator::ensureTimer);
+            }
         }
     }
 
@@ -51,7 +75,18 @@ public final class MarqueeAnimator {
         return active;
     }
 
+    private static void runOnEdt(Runnable task) {
+        if (SwingUtilities.isEventDispatchThread()) {
+            task.run();
+        } else {
+            SwingUtilities.invokeLater(task);
+        }
+    }
+
     private static void ensureTimer() {
+        if (!active) {
+            return;
+        }
         if (timer == null) {
             timer = new Timer(16, event -> tick());
             timer.setCoalesce(true);
@@ -63,7 +98,7 @@ public final class MarqueeAnimator {
     }
 
     private static void stopTimer() {
-        if (timer != null) {
+        if (timer != null && timer.isRunning()) {
             timer.stop();
         }
         lastTick = 0L;
@@ -71,6 +106,21 @@ public final class MarqueeAnimator {
 
     private static void tick() {
         if (!active) {
+            stopTimer();
+            return;
+        }
+        List<MarqueeLabel> snapshot = new ArrayList<>();
+        synchronized (LABELS) {
+            LABELS.removeIf(reference -> reference.get() == null);
+            for (WeakReference<MarqueeLabel> reference : LABELS) {
+                MarqueeLabel label = reference.get();
+                if (label != null) {
+                    snapshot.add(label);
+                }
+            }
+        }
+        if (snapshot.isEmpty()) {
+            stopTimer();
             return;
         }
         long now = System.nanoTime();
@@ -84,16 +134,6 @@ public final class MarqueeAnimator {
             return;
         }
         double pixels = ScrollSpec.marqueePixelsPerSecond() * deltaSeconds;
-        List<MarqueeLabel> snapshot = new ArrayList<>();
-        synchronized (LABELS) {
-            LABELS.removeIf(reference -> reference.get() == null);
-            for (WeakReference<MarqueeLabel> reference : LABELS) {
-                MarqueeLabel label = reference.get();
-                if (label != null) {
-                    snapshot.add(label);
-                }
-            }
-        }
         for (MarqueeLabel label : snapshot) {
             if (label.isShowing() && label.isOverflowing()) {
                 label.advance(pixels);

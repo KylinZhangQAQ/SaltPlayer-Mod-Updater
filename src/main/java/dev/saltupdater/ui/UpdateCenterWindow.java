@@ -57,6 +57,7 @@ import java.util.stream.Collectors;
 public final class UpdateCenterWindow extends JFrame {
     private final UpdateService service;
     private final Theme theme;
+    private final ImageCache sharedImages;
     private final InstalledListPanel installedList;
     private final JLabel statusLabel = new JLabel("就绪 | 选择模组查看详情");
     private final JLabel progressDetail = new JLabel("支持 GitHub Releases；下载完成后会再次确认安装");
@@ -94,7 +95,8 @@ public final class UpdateCenterWindow extends JFrame {
         this.theme = new Theme(service.settings().fontFamily, service.settings().fontScale);
         theme.applyGlobalDefaults();
         ThemeHolder.set(this.theme);
-        this.installedList = new InstalledListPanel(theme, service.settings());
+        this.sharedImages = new ImageCache(service.settings(), theme);
+        this.installedList = new InstalledListPanel(theme, sharedImages);
         this.installedList.setIgnoreHandlers(this::ignoreRowThis, this::ignoreRowPermanent,
                 this::restoreRowIgnore);
         this.cancelButton = new FlatButton("取消下载", theme, FlatButton.Variant.SECONDARY);
@@ -103,7 +105,7 @@ public final class UpdateCenterWindow extends JFrame {
         this.refreshButton = new PillButton("刷新", theme, PillButton.Glyph.REFRESH, false);
         this.settingsButton = new PillButton("设置", theme, PillButton.Glyph.SETTINGS, false);
         this.tabStrip = new TabStrip(theme, this::switchTab);
-        this.detailPanel = new PluginDetailPanel(theme, new ImageCache(service.settings(), theme),
+        this.detailPanel = new PluginDetailPanel(theme, sharedImages, false,
                 this::checkSelected, this::updateSelected, this::editSelectedRepo,
                 this::openPlugin, this::openModManagement);
         this.downloadFloat = new DownloadFloat(theme, service, this::placeDownloadFloat, this::openDownloadManager);
@@ -128,7 +130,7 @@ public final class UpdateCenterWindow extends JFrame {
             }
         });
         MarketPanel.ThemeHolder.set(theme);
-        this.marketPanel = new MarketPanel(service, theme, this::installMarketRepo, this::switchTab);
+        this.marketPanel = new MarketPanel(service, theme, sharedImages, this::installMarketRepo, this::switchTab);
 
         setUndecorated(true);
         setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
@@ -142,7 +144,7 @@ public final class UpdateCenterWindow extends JFrame {
         setMinimumSize(new Dimension(minWidth, minHeight));
         setSize(targetWidth, targetHeight);
         setLocationRelativeTo(null);
-        setIconImage(createIcon());
+        AppWindowIcon.apply(this, theme);
         setBackground(new Color(0, 0, 0, 0));
         try {
             setShape(new java.awt.geom.RoundRectangle2D.Double(0, 0, targetWidth, targetHeight, 12, 12));
@@ -590,6 +592,7 @@ public final class UpdateCenterWindow extends JFrame {
         }
         installedList.close();
         detailPanel.close();
+        sharedImages.close();
         super.dispose();
     }
 
@@ -1377,7 +1380,8 @@ public final class UpdateCenterWindow extends JFrame {
             area.setBackground(theme.surface);
             area.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
             JScrollPane scroll = new JScrollPane(area);
-        ModernScrollBarUI.apply(scroll, theme);
+            ModernScrollBarUI.apply(scroll, theme);
+            SmoothScrollController.install(scroll);
             scroll.setBorder(BorderFactory.createLineBorder(theme.border));
             scroll.setPreferredSize(new Dimension(560, 220));
             FlatButton cancel = new FlatButton(secoedary, theme, FlatButton.Variant.SECONDARY);
@@ -1417,7 +1421,8 @@ public final class UpdateCenterWindow extends JFrame {
             area.setBackground(theme.surface);
             area.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
             JScrollPane scroll = new JScrollPane(area);
-        ModernScrollBarUI.apply(scroll, theme);
+            ModernScrollBarUI.apply(scroll, theme);
+            SmoothScrollController.install(scroll);
             scroll.setBorder(BorderFactory.createLineBorder(theme.border));
             scroll.setPreferredSize(new Dimension(540, 260));
             FlatButton close = new FlatButton("关闭", theme, FlatButton.Variant.PRIMARY);
@@ -1479,7 +1484,8 @@ public final class UpdateCenterWindow extends JFrame {
             detail.setBackground(theme.surface);
             detail.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
             JScrollPane scroll = new JScrollPane(detail);
-        ModernScrollBarUI.apply(scroll, theme);
+            ModernScrollBarUI.apply(scroll, theme);
+            SmoothScrollController.install(scroll);
             scroll.setBorder(BorderFactory.createLineBorder(theme.border));
             scroll.setPreferredSize(new Dimension(560, 180));
 
@@ -1537,7 +1543,8 @@ public final class UpdateCenterWindow extends JFrame {
             detail.setBackground(theme.surface);
             detail.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
             JScrollPane scroll = new JScrollPane(detail);
-        ModernScrollBarUI.apply(scroll, theme);
+            ModernScrollBarUI.apply(scroll, theme);
+            SmoothScrollController.install(scroll);
             scroll.setBorder(BorderFactory.createLineBorder(theme.border));
             scroll.setPreferredSize(new Dimension(540, 120));
             FlatButton folder = new FlatButton("打开任务目录", theme, FlatButton.Variant.SECONDARY);
@@ -1604,7 +1611,8 @@ public final class UpdateCenterWindow extends JFrame {
             steps.setBackground(theme.surface);
             steps.setBorder(BorderFactory.createEmptyBorder(12, 14, 12, 14));
             JScrollPane scroll = new JScrollPane(steps);
-        ModernScrollBarUI.apply(scroll, theme);
+            ModernScrollBarUI.apply(scroll, theme);
+            SmoothScrollController.install(scroll);
             scroll.setBorder(BorderFactory.createLineBorder(theme.border));
             scroll.setPreferredSize(new Dimension(580, 330));
             FlatButton open = new FlatButton("打开 GitHub 创建页", theme, FlatButton.Variant.PRIMARY);

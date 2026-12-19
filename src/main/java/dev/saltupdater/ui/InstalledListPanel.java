@@ -30,6 +30,7 @@ public final class InstalledListPanel extends JPanel {
 
     private final Theme theme;
     private final ImageCache images;
+    private final boolean ownsImages;
     private final SearchBar searchBar;
     private final JPanel rowsPanel = new JPanel() {
         @Override
@@ -60,9 +61,18 @@ public final class InstalledListPanel extends JPanel {
     private String category = "全部";
 
     public InstalledListPanel(Theme theme, dev.saltupdater.core.Settings settings) {
+        this(theme, new ImageCache(settings, theme), true);
+    }
+
+    public InstalledListPanel(Theme theme, ImageCache sharedImages) {
+        this(theme, sharedImages, false);
+    }
+
+    private InstalledListPanel(Theme theme, ImageCache images, boolean ownsImages) {
         super(new BorderLayout(0, 16));
         this.theme = theme;
-        this.images = new ImageCache(settings, theme);
+        this.images = images;
+        this.ownsImages = ownsImages;
         this.retryTimer = new javax.swing.Timer(1400, event -> refreshPanels());
         this.retryTimer.setRepeats(false);
         setOpaque(false);
@@ -119,23 +129,19 @@ public final class InstalledListPanel extends JPanel {
         rowsPanel.setBackground(theme.surfaceStrong);
         rowsPanel.setLayout(new BoxLayout(rowsPanel, BoxLayout.Y_AXIS));
         scroll = new JScrollPane(rowsPanel);
-        scroll.getViewport().setScrollMode(javax.swing.JViewport.SIMPLE_SCROLL_MODE);
         scroll.setBorder(BorderFactory.createEmptyBorder());
-        scroll.setOpaque(false);
-        scroll.getViewport().setOpaque(true);
-        scroll.getViewport().setBackground(theme.surfaceStrong);
         scroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
         scroll.setVerticalScrollBarPolicy(ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED);
         ModernScrollBarUI.apply(scroll, theme);
-        // ModernScrollBarUI resets the viewport opacity and scroll increments; restore them
-        // after applying it so wheel scrolling and clipping behave normally.
+        // Solid opaque viewport enables hardware-accelerated BLIT_SCROLL_MODE without tearing.
         scroll.setOpaque(false);
         scroll.getViewport().setOpaque(true);
         scroll.getViewport().setBackground(theme.surfaceStrong);
+        scroll.getViewport().setScrollMode(javax.swing.JViewport.BLIT_SCROLL_MODE);
         JScrollBar bar = scroll.getVerticalScrollBar();
         ScrollSpec.configure(bar);
         bar.setPreferredSize(new Dimension(8, 8));
-        bar.addAdjustmentListener(event -> repaint());
+        SmoothScrollController.install(scroll, SmoothScrollController.Profile.LIST);
         add(scroll, BorderLayout.CENTER);
 
         searchBar.addDocumentListener(new DocumentListener() {
@@ -269,7 +275,9 @@ public final class InstalledListPanel extends JPanel {
 
     public void close() {
         retryTimer.stop();
-        images.close();
+        if (ownsImages && images != null) {
+            images.close();
+        }
     }
 
     private boolean matchesQuery(ModRow row, String needle) {

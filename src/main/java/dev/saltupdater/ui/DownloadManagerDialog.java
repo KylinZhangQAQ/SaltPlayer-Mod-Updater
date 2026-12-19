@@ -42,6 +42,7 @@ public final class DownloadManagerDialog {
                             Map<ModRow, String> details, Map<String, Long> startedAt,
                             UpdateService service, Runnable onClosed) {
         JDialog dialog = new JDialog(owner, "下载管理", false);
+        AppWindowIcon.apply(dialog, theme);
         dialog.setUndecorated(true);
         dialog.setDefaultCloseOperation(JDialog.DISPOSE_ON_CLOSE);
 
@@ -77,6 +78,7 @@ public final class DownloadManagerDialog {
         scroll.getViewport().setBackground(theme.surface);
         scroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
         ModernScrollBarUI.apply(scroll, theme);
+        SmoothScrollController.install(scroll);
         scroll.setOpaque(true);
         scroll.getViewport().setOpaque(true);
         scroll.getViewport().setBackground(theme.surface);
