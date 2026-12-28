@@ -1,264 +1,306 @@
-﻿# 模组更新中心（Salt Player for Windows）
+﻿# 模组更新中心（Salt Player Mod Updater）
 
-<p align="center"><img src="screenshots/social-preview-1.7.2.png" alt="模组更新中心 1.7.2" width="900"></p>
+<p align="center">
+  <img src="screenshots/social-preview-2.0.0.png" alt="模组更新中心 2.0.0" width="960">
+</p>
 
-一个面向 **Salt Player for Windows（SPW）** 的本地插件管理工具。它会扫描 `workshop/plugins` 下的全部模组，读取每个模组清单里的 GitHub 仓库地址，检查 GitHub Releases，并提供带进度、错误码、失败原因和确认安装的一键更新流程。
+<p align="center">
+  <strong>面向 Salt Player for Windows 的现代插件管理与市场中心</strong>
+</p>
 
-当前版本：**2.0.0** · [更新日志](CHANGELOG.md)
+<p align="center">
+  <a href="https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/tag/v2.0.0"><strong>下载正式版 v2.0.0</strong></a>
+  &nbsp;·&nbsp;
+  <a href="docs/release-2.0.0.md">2.0.0 发布说明</a>
+  &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">更新日志</a>
+  &nbsp;·&nbsp;
+  <a href="LICENSE">MIT License</a>
+</p>
+
+---
+
+**模组更新中心（`updatemod` / `dev.saltupdater`）** 是一个面向 **Salt Player for Windows（SPW）** 的本地插件管理与市场工具。它会自动扫描 `workshop/plugins` 中的已安装模组，对接 GitHub Releases 检查更新，提供多任务并发下载、安全校验、二次确认安装、备份回滚与关闭后自动替换，并内置 **GitHub / Steam 双源插件市场** 与 **节日 / 二十四节气彩蛋系统**。
 
 > **AI 声明 / AI Disclosure**  
-> 本项目的插件代码、界面、构建脚本和文档均由 AI 生成；仅使用 SPW Workshop API、PF4J 等第三方依赖。没有人工编写插件业务代码。
+> 本项目的插件代码、界面、构建脚本和文档均由 AI 生成；仅使用 SPW Workshop API、PF4J、JNA 等第三方依赖，没有人工编写插件业务代码。
 
-> **适用版本**  
-> 本插件面向 **Salt Player for Windows（SPW）**（支持微软商店版与 Steam 版）。编译与 API 基线已更新至 **SPW Workshop API `0.1.0-dev25`**，已在 **Microsoft Store Salt Player `1.20.0.0`** 实机验证通过（同时兼容 `1.19.3`）。Steam 创意工坊内容由 Steam 客户端订阅和下载，本插件只在插件市场读取公开工坊元数据并跳转，不绕过 Steam。
+> **版本与兼容性基线**  
+> - **当前正式版本**：`2.0.0`（SPW Workshop API `0.1.0-dev25`）  
+> - **已验证宿主**：Salt Player for Windows `1.20.0.0`（支持微软商店版与 Steam 版）  
+> - **Steam 工坊说明**：本插件仅在市场中读取 Steam 创意工坊公开元数据并跳转到 Steam 客户端订阅，不绕过 Steam 的授权与下载机制。
 
-> **⚠️ GitHub API 限制（重要）**  
-> 未登录 GitHub 的匿名 API 限额只有 **60 次/小时**，批量检查、频繁重试或连续检查多个模组时很容易触发 `403 rate limit`。  
-> 建议在 **设置 → GitHub Token** 中填入只勾选 `public_repo` 的 Token；Token 只保存在本机插件数据目录，不会上传。触发限制时界面会显示 `GH-403-RATE` 和恢复时间。
+---
 
-| 已安装模组 | 插件市场（GitHub / Steam） |
-| --- | --- |
-| ![已安装模组](screenshots/installed.png) | ![插件市场](screenshots/ui-java.png) |
+## 下载正式版
 
-## 功能
+- **最新版本**：[`v2.0.0 — 节日彩蛋与全新使用体验`](https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/tag/v2.0.0)
+- **直接下载安装包**：[`plugin-dev.saltupdater-2.0.0.spmod`](https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/download/v2.0.0/plugin-dev.saltupdater-2.0.0.spmod)（`29.10 MiB`）
+- **SHA-256**：`F18B643BBF364C53E526C9AB29B00721089A994FF3CE52DA624161DA311293A9`
 
-- **扫描全部已安装模组**：从 PF4J `MANIFEST.MF` 读取 `Plugin-Id`、`Plugin-Version`、`Plugin-Name`、`Plugin-Provider`、`Plugin-Open-Source-Url`。
-- **GitHub Releases 检查**：读取最新正式 Release（可选包含 Pre-release），按语义化版本比较，自动选择 `.spmod` 资产。
-- **缺少仓库地址时可手动补充**：在详情面板点“设置仓库”，支持 `https://github.com/作者/仓库`、`作者/仓库`、SSH 地址；映射保存在插件数据目录。
-- **人类可读的下载进度**：右下角悬浮圆环实时显示百分比，悬停可看已下载/总大小与实时速度，点击即可取消下载。
-- **明确的失败原因**：错误代码 + 中文原因 + 处理建议 + 可复制的技术详情。
-- **下载后二次确认**：显示版本、安装包、大小、SHA-256，确认后才安装。
-- **直接安装 + 关闭后安装兜底**：
-  - 先尝试直接替换文件；
-  - 如果文件被 Salt Player 占用，自动生成后台安装任务，等播放器退出后备份旧版、解压新版、失败自动回滚，并可自动重启。
-- **安装前校验**：ZIP 完整性、路径穿越、插件 ID 与 Release 版本一致性、SHA-256（Release 提供 digest 时）。
-- **自动检查**：启动时检查 / 每日检查 / 仅手动，三选一；默认启动时检查并提示。
-- **插件市场**：GitHub 与 Steam 双源浏览、搜索、分类和排序；GitHub 可直接安装/更新，Steam 只做展示并跳转到 Steam 客户端订阅；两个来源永远分组显示，不混在一起。
-- **README 阅读**：市场详情中的 README 支持 emoji、链接和文本排版，自动铺满右侧并滚动阅读；README 标题栏的「更多」可直接打开 GitHub 网页版 README。
-- **下载缓存管理**：安装成功后自动清理安装包；安装失败保留文件，重启后可复用；首次打开会提示处理遗留下载缓存，并在删除前显示具体路径。
-- **历史版本安装**：市场安装按钮支持分裂菜单，默认安装最新版本，也可以选择任意历史 Release。
-- **ZIP 安装包**：优先使用 `.spmod`，同时识别包含插件清单的 `.zip`；源码压缩包和没有插件清单的文件会被明确拒绝。
-- **忽略更新**：已安装插件支持忽略本次或永久忽略更新提示，也可以随时恢复。
-- **更统一的市场界面**：打开仓库直接进入发布页，README 通过「更多」打开 GitHub 网页；分类、标签页和行分隔线会随窗口和字体自适应。
-- **字体缩放适配**：支持 85%–125% 字体缩放，详情、市场、分类、README 与更新日志同步适配，窗口自由缩放时不裁切文字。
-- **备份管理**：可以彻底关闭备份、设置保留份数，并一键清理全部历史备份。
-- **Token 教程**：内置 GitHub Token 获取步骤，说明匿名 60 次/小时与 Token 限额差异。
-- **顶部入口**：标题栏原生按钮（需要 `class-transform` 权限）、`Ctrl+Alt+U` 全局快捷键、配置页按钮。不提供托盘图标。
-- **Compose Desktop 原生界面与安全回退（v2.0）**：默认启用 Compose Desktop 统一主窗口与各独立窗口（市场、已安装插件、详情、下载管理、设置、README），直接复用 Salt Player 1.20.0 宿主运行时并支持 4K/2K 双屏 DPI 与深浅色即时切换；同时完整保留 Swing 回退路径（异常自动回退，或通过 `-Dsaltupdater.ui.swing=true` 手动切换）。
-- **现代卡片 UI**：浅色/深色自适应，统一圆角、按钮、开关、输入框、对话框和来源徽章。
-- **网络适配**：可填 GitHub Token（提高 API 限额）、代理；代理留空时自动使用 Windows 系统代理，填 `direct` 强制直连。
-- **按需权限**：`key-bindings` 用于全局快捷键，`class-transform` 用于标题栏原生按钮；两者不可用时其余功能照常。
+---
 
-## 安装
+## 软件界面展示
 
-1. 下载 `plugin-dev.saltupdater-2.0.0.spmod`。
-2. 打开 Salt Player → **设置 → 创意工坊 → 模组管理 → 导入模组**。
-3. 选择 `.spmod`，确认名称后导入。
-4. 在模组操作菜单选择 **启用**；按需勾选权限（`key-bindings` 用于 `Ctrl+Alt+U` 快捷键，`class-transform` 用于标题栏原生按钮；两者均不勾选时，仍可通过配置页按钮完整使用更新中心）。
-5. 打开该模组的 **配置**，点击 **打开模组更新中心**。
+### 核心工作区
 
-> 也可以直接把 `.spmod` 放在 `workshop/plugins` 下并解压为同名目录，再把 `dev.saltupdater` 写入 `enabled.txt`。推荐仍然使用官方的“导入模组”流程。
+| 主窗口（已安装插件与详情） | 插件市场（GitHub / Steam 双源） |
+| :---: | :---: |
+| ![主窗口](screenshots/main-2.0.0.png) | ![插件市场](screenshots/market-2.0.0.png) |
 
-## 使用
+### 设置与 GitHub Token 引导
 
-1. 打开更新中心后，点 **检查全部**。
-2. 左侧列表会显示每个模组的当前版本、最新版本和状态：
-   - `可更新`：GitHub 上有更高版本；
-   - `已是最新`：版本不高于当前；
-   - `未设置仓库`：清单没有 `Plugin-Open-Source-Url`，点右侧“设置仓库”补充；
-   - `失败`：右侧会显示错误代码、原因和建议。
-3. 选中模组，右侧可以查看 Release 说明、打开仓库/发布页/安装目录。
-4. 点 **更新**，确认下载；下载完成后会再次询问 **是否确认安装**。
-5. 如果直接替换失败（文件被占用），会提示“已加入安装队列”。关闭 Salt Player 后，后台助手会：
-   - 备份旧 `.spmod` 和旧目录；
-   - 解压新版本；
-   - 失败时回滚；
-   - 如果开启了“关闭后自动重启”，自动启动 Salt Player。
+| 更新中心设置 | GitHub Token 中文获取引导 |
+| :---: | :---: |
+| ![更新中心设置](screenshots/settings-2.0.0.png) | ![GitHub Token 引导](screenshots/token-guide-2.0.0.png) |
 
-### 插件市场
+### 2.0.0 节日与二十四节气彩蛋
 
-窗口顶部有两个页签：
+| 节日与节气统一设置 | 35 个节日支持清单 |
+| :---: | :---: |
+| ![节日与节气设置](screenshots/easter-egg-settings-2.0.0.png) | ![节日支持清单](screenshots/festival-catalog-2.0.0.png) |
 
-- **已安装模组**：检查、下载和更新本地模组。
-- **插件市场**：搜索 GitHub 与 Steam 插件，按来源分组显示。
+| 春节沉浸式祝福贺卡 | 中秋节沉浸式祝福贺卡 |
+| :---: | :---: |
+| ![春节贺卡](screenshots/festival-card-spring-2.0.0.png) | ![中秋节贺卡](screenshots/festival-card-midautumn-2.0.0.png) |
 
-市场里：
-- **GitHub 插件**：来自 GitHub topic `salt-player-plugins` 的仓库，可打开仓库或直接安装/更新；安装会读取最新 Release 的 `.spmod`。新插件安装后如果模组管理仍显示未启用，请手动启用一次；已有插件的更新会保留原启用状态。
-- **Steam 创意工坊**：只展示标题、封面、简介、订阅数和更新时间，点击 **在 Steam 打开** 跳转到 Steam 页面。Steam 内容由 Steam 客户端订阅和下载，本插件不绕过 Steam。
-- 来源筛选：全部 / GitHub / Steam；搜索会同时查询两个来源，但结果始终分节展示，不会混淆来源。
-- **排序**：统一提供「推荐排序 / 最近更新 / 名称」；GitHub 额外提供「Star 最多」，Steam 额外提供「订阅最多」。切换来源时自动刷新可用排序；不适用时回到推荐排序。
+---
 
-### 备份管理
+## 核心功能
 
-- 设置里的 **保留安装备份** 可以完全关闭备份保留。
-- **保留备份数** 控制最多保留几份；关闭备份后不再保留任何历史备份。
-- **清理全部备份** 会删除已经保存的所有旧版备份，不影响当前已安装插件。
-- 即使关闭备份，安装失败时仍会使用一次临时回滚目录，成功后立即删除。
+### 已安装插件管理与更新
 
-### 批量更新
+- **自动扫描全部已安装模组**：从 PF4J `MANIFEST.MF` 读取 `Plugin-Id`、`Plugin-Version`、`Plugin-Name`、`Plugin-Provider` 与 `Plugin-Open-Source-Url`；缺少仓库地址时可在详情页手动绑定。
+- **GitHub Releases 自动检查**：支持「启动时检查 / 每日检查 / 仅手动」三种模式，可选包含 Pre-release；按语义化版本自动比对，并支持忽略指定版本或永久忽略更新。
+- **并发下载与明确反馈**：支持同时下载多个插件，实时展示下载进度与状态；失败时提供清晰的错误代码、中文原因与处理建议。
+- **安装前安全校验与二次确认**：安装前校验 ZIP 完整性、路径安全、插件 ID 与版本号一致性及 SHA-256（Release 提供 digest 时），并在弹窗中确认后才执行安装。
+- **直接安装 + 关闭后替换兜底**：优先直接替换；若文件正被 Salt Player 占用，自动转入后台安装队列，在播放器退出后备份旧版、解压新版、失败自动回滚，并可按设置自动重启播放器。
+- **备份与恢复管理**：可开关备份保留、设置保留份数（1 / 2 / 3 / 5 份）、查看历史备份并一键恢复或清理全部备份。
 
-点 **全部更新**：先依次下载所有可更新模组，下载完成后统一确认安装。单个失败不会阻塞其他模组。
+### GitHub / Steam 双源插件市场
 
-### 设置
+- **双源分组浏览**：同时聚合 GitHub（`salt-player-plugins` topic）与 Steam 创意工坊插件，来源始终清晰分组，不混淆。
+- **精准搜索、分类与排序**：支持按插件名称、作者与简介检索；提供分类筛选及「推荐排序 / 最近更新 / 名称 / Star 最多 / 订阅最多」排序，重新搜索或切换分类后列表自动回到顶部。
+- **历史版本安装与 README 阅读**：GitHub 插件支持安装最新版或选择任意历史 Release；右侧支持实时预览 README 并可打开独立阅读窗口，所有 Markdown 图片统一使用内置图片查看器查看大图。
 
-配置页或更新中心右上角“设置”都可以调整：
+### 网络、Token 与多入口
 
-| 设置 | 默认 | 说明 |
+- **GitHub Token 与代理支持**：内置中文 Token 引导与实时校验；代理留空自动跟随 Windows 系统代理，填写 `direct` 强制直连。
+- **按需入口**：支持标题栏原生入口按钮（需 `class-transform` 权限）、全局快捷键 `Ctrl+Alt+U`（需 `key-bindings` 权限），以及模组配置页入口。不提供托盘图标。
+
+---
+
+## 2.0.0 特色功能
+
+- **35 个节日 + 24 个中国二十四节气彩蛋**：完整覆盖中国传统节日（含动态除夕计算与南方/北方小年自定义）、中国现代纪念日、国际生活节日及全年 24 节气；用户主动打开插件中心且恰逢当天时自动展示专属贺卡（每年每个节日/节气仅自动展示一次，后台或仅启动播放器时不会打扰）。
+- **沉浸式比例缩放贺卡与随时预览**：61 张高清插画支持春节、中秋节等节日多套随机呈现；贺卡遵循普通桌面窗口层级（不强制置顶），拖拽任意边框或角落均可保持画面比例平滑缩放，并可在设置中随时手动预览全部贺卡。
+- **全新统一桌面界面**：主窗口、市场、详情、README 阅读器、下载管理、备份管理与设置窗口全面焕新，支持浅色、深色与跟随系统三种主题即时切换。
+- **多显示器与高 DPI 适配**：优化 4K / 2K 混合缩放屏幕下的窗口渲染、拖拽流畅度与位置记忆，并提供「恢复默认窗口大小」一键重置主窗口与已打开的次级窗口。
+- **自定义字体、缩放与并发控制**：默认字体清晰标注为「默认（跟随系统）」，支持自定义系统字体与 85%–125% 界面缩放、滚动速度实时生效，以及 1–10 个同时下载任务数自定义（默认 3 个）。
+
+---
+
+## 安装与升级
+
+### 首次安装
+
+1. 前往 [v2.0.0 Release 页面](https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/tag/v2.0.0) 下载 `plugin-dev.saltupdater-2.0.0.spmod`。
+2. 打开 Salt Player for Windows，进入 **设置 → 创意工坊 → 模组管理 → 导入模组**。
+3. 选择已下载的 `.spmod` 文件并确认导入。
+4. 在模组列表中 **启用**「模组更新中心」，并按需勾选权限：
+   - `key-bindings`：启用全局快捷键 `Ctrl+Alt+U` 打开更新中心；
+   - `class-transform`：在播放器顶部标题栏显示快捷入口按钮；
+   - 若暂不勾选上述权限，仍可通过该模组的 **配置 → 打开模组更新中心** 完整使用全部功能。
+
+### 从旧版本升级
+
+- **推荐方式**：在旧版模组更新中心点击「检查全部」在线更新，或下载 `plugin-dev.saltupdater-2.0.0.spmod` 后通过 Salt Player 的 **导入模组** 覆盖安装并重启播放器。
+- **配置兼容**：原有仓库映射、GitHub Token、代理、主题、缩放比例与备份设置均会自动保留；旧版默认字体配置会自动平滑兼容为「默认（跟随系统）」，手动选定的自定义字体不受影响。
+
+---
+
+## 设置项说明
+
+可通过主窗口右上角 **设置** 或模组配置页打开「更新中心设置」：
+
+| 设置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | 自动检查 | 启动时检查 | 启动时检查 / 每日检查 / 仅手动 |
-| 包含预发布版本 | 关 | 开启后会检查 Pre-release |
-| 关闭后自动重启 | 开 | 仅对“关闭后安装”生效 |
-| 启动时打开更新中心 | 关 | 启动完成后自动打开窗口 |
-| 标题栏悬浮按钮 | 开 | 实验性；失败时用 `Ctrl+Alt+U` 或托盘菜单 |
-| 保留安装备份 | 开 | 关闭后不保留任何历史备份 |
-| 保留备份数 | 2 | 仅开启备份时生效 |
-| GitHub Token | 空 | 可选；匿名 API 限额 60 次/小时 |
-| 代理 | 空 | 留空自动使用 Windows 系统代理；填 `direct` 强制直连 |
+| 包含预发布版本（Pre-release） | 关 | 开启后会检查 GitHub Pre-release 版本 |
+| 关闭后安装完成后自动重启 Salt Player | 开 | 仅在文件被占用触发「关闭后安装」时生效 |
+| Salt Player 启动时自动打开更新中心 | 关 | 播放器启动完成后自动打开插件中心（不触发自动贺卡弹窗） |
+| 显示标题栏悬浮按钮（实验性） | 开 | 在播放器顶部显示快捷入口；关闭后可通过 `Ctrl+Alt+U` 或模组配置页打开 |
+| 节日与节气彩蛋 | 开（35 节日 + 24 节气） | 点击「配置与预览」统一开关节日/节气彩蛋、切换南方/北方小年及手动预览全部贺卡 |
+| 保留安装备份 / 保留备份数 | 开 / 2 份 | 可选保留 1 / 2 / 3 / 5 份；支持恢复备份、清理全部备份与打开备份文件夹 |
+| GitHub Token | 空 | 可选；点击「如何获取 GitHub Token?」查看内置中文引导并在线验证 |
+| 代理 | 空 | 留空自动使用 Windows 系统代理；填写 `direct` 强制直连 |
+| 同时下载任务数 | 3 个 | 支持 1–10 个并发下载任务，批量更新更高效 |
+| 外观主题 | 跟随系统 | 跟随系统 / 浅色 / 深色，切换后即时生效 |
+| 界面字体 | 默认（跟随系统） | 支持筛选并切换已安装的系统字体 |
+| 字体大小 | 100% | 支持 85%–125% 缩放 |
+| 滚动速度 | 72 px | 调整列表简介滚动速度，保存后立即生效 |
+| 恢复默认窗口大小 | — | 一键将主窗口及当前已打开的次级窗口恢复至当前显示器默认尺寸并居中 |
 
-Token 教程在设置里的 **如何获取**，或配置页的 **如何获取 GitHub Token**。匿名 API 限额为 **60 次/小时**，填 Token 后为 **5000 次/小时**。
+---
 
-## 错误代码
+## GitHub Token 配置
+
+- **为什么要配置**：GitHub 匿名 API 限额为 **60 次/小时**，批量检查更新或频繁搜索插件市场时容易触发 `GH-403-RATE` 限流；配置个人只读 Token 后限额可提升至 **5,000 次/小时**。
+- **内置中文引导**：进入 **设置 → GitHub Token → 如何获取 GitHub Token?**，按页面内的 5 步中文指引即可完成创建、权限选择与实时有效性验证。
+- **最小权限建议**：
+  - **推荐 Fine-grained Token**：Repository access 选择 `Public repositories`（只读），无需勾选任何额外写权限；
+  - **兼容 Classic Token**：不勾选任何敏感写权限即可访问公开仓库与 Releases（如需访问私有插件仓库可按需勾选 `repo`）。
+- **本地安全存储**：Token 仅保存在您本机 `workshop/data/dev.saltupdater/config.json` 中，仅在请求 GitHub API 时发送至 GitHub，不会上传至任何第三方服务器。
+
+---
+
+## 常见问题
+
+- **提示 `GH-403-RATE`（API 限流）怎么办？**  
+  匿名访问达到每小时 60 次上限。在「设置 → GitHub Token → 如何获取 GitHub Token?」中配置个人只读 Token 即可解除限流，或等待提示的恢复时间后再试。
+- **下载失败或连接超时怎么办？**  
+  检查网络环境或在「设置 → 代理」中留空以自动使用 Windows 系统代理（若无需代理可填写 `direct` 强制直连）；若单个插件下载失败，可直接在详情页重新点击更新重试。
+- **提示文件被占用、需要重启 Salt Player？**  
+  Windows 下正在加载的插件文件可能被播放器进程占用。确认后插件会自动加入后台安装队列，关闭 Salt Player 后自动完成备份、替换与（可选）重启。
+- **更新完成后为什么还是显示旧版本？**  
+  直接替换文件不会热重载已运行 JVM 中的旧类，重启一次 Salt Player 即可加载新版本。
+- **新安装的插件未自动启用怎么办？**  
+  首次从市场安装新插件后，请前往 Salt Player 的 **设置 → 创意工坊 → 模组管理** 手动启用一次；对已安装插件执行更新会自动保留原有启用状态。
+- **Steam 创意工坊的插件如何安装？**  
+  在插件市场选中 Steam 插件后点击「在 Steam 打开」，在 Steam 客户端订阅即可，本插件不绕过 Steam 下载机制。
+- **日志保存在哪里？**  
+  日志路径为 `workshop/data/dev.saltupdater/logs/updater.log`。
+
+<details>
+<summary>展开查看完整错误代码参考表</summary>
 
 | 代码 | 含义 / 处理 |
 | --- | --- |
 | `NET-DNS` | 无法解析 GitHub 域名；检查 DNS 或代理 |
-| `NET-CONNECT` | 无法连接 GitHub；检查网络/代理端口 |
-| `NET-TIMEOUT` | 连接超时；稍后重试或换代理 |
-| `NET-TLS` | TLS 握手失败；检查系统时间、证书替换软件、代理 HTTPS 支持 |
-| `GH-401` | Token 无效或过期；重新生成 Token |
-| `GH-403` | GitHub 拒绝请求；私有仓库需要 Token，或网络被限制 |
-| `GH-403-RATE` | API 限额用完；填 Token 或等到提示的恢复时间 |
-| `GH-404` | 仓库/Release 不存在；检查仓库地址、是否公开 |
-| `GH-NO-RELEASE` | 没有可比较的 Release；确认作者发了 Release 且标签是版本号 |
-| `GH-ASSET-MISSING` | Release 没有 `.spmod` 资产；打开发布页手动下载 |
+| `NET-CONNECT` | 无法连接 GitHub；检查网络或代理端口 |
+| `NET-TIMEOUT` | 连接超时；稍后重试或更换代理 |
+| `NET-TLS` | TLS 握手失败；检查系统时间或代理 HTTPS 支持 |
+| `GH-401` | Token 无效或过期；请重新生成 Token |
+| `GH-403` | GitHub 拒绝请求；私有仓库需配置 Token，或当前网络受限 |
+| `GH-403-RATE` | API 限额用完；配置 Token 或等待恢复时间 |
+| `GH-404` | 仓库或 Release 不存在；检查仓库地址及可见性 |
+| `GH-NO-RELEASE` | 没有可比较的 Release；确认仓库已发布带版本号标签的 Release |
+| `GH-ASSET-MISSING` | Release 缺少可用的 `.spmod` 或插件 `.zip` 资产；可打开发布页手动查看 |
 | `GH-SEARCH` | GitHub 市场搜索返回异常；稍后重试 |
-| `STEAM-403` | Steam 暂时拒绝请求；稍后重试或打开浏览器 |
+| `STEAM-403` | Steam 暂时拒绝请求；稍后重试或浏览器打开 |
 | `STEAM-404` | Steam 工坊页面不存在 |
 | `STEAM-JSON` | Steam 详情数据解析失败 |
-| `STEAM-IO` | 读取 Steam 工坊失败；检查网络/代理 |
+| `STEAM-IO` | 读取 Steam 工坊失败；检查网络或代理 |
 | `MARKET-SEARCH` | 市场搜索失败；检查网络或 GitHub API 限额 |
-| `MARKET-INSTALL` | 从市场安装失败；查看日志和 Release 资产 |
+| `MARKET-INSTALL` | 从市场安装失败；查看日志与 Release 资产 |
 | `REPO-INVALID` | 仓库地址格式无法识别 |
 | `VER-INVALID` | 当前版本或标签不是可比较的版本号 |
 | `DL-404` | 下载地址失效；重新检查或打开发布页 |
-| `DL-403` | 下载被 GitHub 拒绝；私有仓库填 Token 或稍后重试 |
+| `DL-403` | 下载被 GitHub 拒绝；检查权限或稍后重试 |
 | `DL-5XX` | GitHub 下载服务器临时故障；稍后重试 |
 | `DL-DISK` | 磁盘空间不足 |
 | `DL-SIZE` | 下载大小与 Release 不一致 |
 | `DL-HASH` | SHA-256 校验不匹配；重试并核对发布页 |
 | `DL-CANCELLED` | 用户取消下载 |
-| `PKG-ZIP` | ZIP 损坏或不完整 |
-| `PKG-PATH` | 安装包包含路径穿越/绝对路径，已拒绝 |
-| `PKG-ID-MISMATCH` | 包内插件 ID 与当前模组不一致，可能选错资产 |
+| `PKG-ZIP` | 压缩包损坏或不完整 |
+| `PKG-MANIFEST` | 安装包缺少有效 `META-INF/MANIFEST.MF` 插件清单（源码包会被拒绝） |
+| `PKG-PATH` | 安装包包含路径穿越或绝对路径，已拒绝 |
+| `PKG-ID-MISMATCH` | 包内插件 ID 与当前模组不一致 |
 | `PKG-VERSION-MISMATCH` | 包内版本与 Release 不一致 |
-| `INS-LOCKED` | 文件被 Salt Player 占用；使用关闭后安装 |
+| `INS-LOCKED` | 文件被 Salt Player 占用；将自动转为关闭后安装 |
 | `INS-DEFER` | 无法创建后台安装任务；检查数据目录权限 |
-| `INS-FAILED` | 直接安装失败；查看日志 |
+| `INS-FAILED` | 直接安装失败；请查看日志 |
 
-日志位置：`workshop/data/dev.saltupdater/logs/updater.log`（在更新中心点“打开日志”即可）。
+</details>
+
+---
 
 ## 从源码构建
 
-要求：
+### 环境要求
 
-- JDK 25 或更高（构建脚本默认找 `JAVA_HOME`，其次 `D:\JDK26`）。
-- 本仓库 `tools/` 下的编译依赖：
-  - `spw-api.jar`（SPW Workshop API `0.1.0-dev25`，Apache-2.0）
-  - `pf4j-3.12.0.jar`（Apache-2.0）
-  - `kotlin-stdlib-2.4.20.jar`（Apache-2.0）
-  - `jna-5.17.0.jar`（Apache-2.0）
+- **JDK 25 或更高**（`build.ps1` 按 `JAVA_HOME` → 内置工具链 → `D:\JDK26` 顺序查找）
+- **Salt Player for Windows `1.20.0.0`**（用于提供 `compileOnly` 的宿主 Compose Desktop 依赖，不打入插件包）
+- 仓库 `tools/` 目录下的编译依赖：`spw-api.jar`（`0.1.0-dev25`）、`pf4j-3.12.0.jar`、`kotlin-stdlib-2.4.20.jar`、`jna-5.17.0.jar`
 
-Windows：
+### 构建命令（Windows PowerShell）
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
 .\build.ps1
 ```
 
-产物：
+正式产物输出路径：
 
+```text
+build/libs/plugin-dev.saltupdater-2.0.0.spmod
 ```
-build/libs/plugin-dev.saltupdater-1.8.0.spmod；内部测试包使用 `build.ps1 -Test`，文件名带 `-test.yyyyMMddHHmm`，manifest 版本保持当前正式版本号。
-```
 
-`build.ps1` 只做三件事：`javac --release 25` 编译、复制资源、用 `tools/Build.java` 生成 `.spmod`。插件运行时只依赖 `java.base` + `java.desktop`，不打包任何第三方运行时库。
+使用 `.\build.ps1 -Test` 可生成带时间戳后缀 `-test.yyyyMMddHHmm` 的内部测试包（manifest 版本号保持 `VERSION` 中的正式版本号）。
 
-### 测试
+`build.ps1` 会依次执行：Java 源码编译（`javac --release 25`）→ Kotlin Compose 界面与标题栏钩子编译（`tools/build-kotlin.ps1`）→ 资源复制 → `tools/Build.java` 打包生成 `.spmod`。运行时直接复用 Salt Player 1.20.0 宿主自带的 Compose Desktop 运行环境。
 
-```powershell
-# 核心单元/集成测试：版本、JSON、仓库解析、扫描、包校验、直接安装
-java -cp "build/test-classes;build/classes;tools/spw-api.jar;tools/pf4j-3.12.0.jar;tools/kotlin-stdlib-2.4.20.jar" SelfTest
-
-# 真实 GitHub Release 探测（需要网络）
-java -cp "build/test-classes;build/classes;tools/spw-api.jar;tools/pf4j-3.12.0.jar;tools/kotlin-stdlib-2.4.20.jar" LiveProbe
-
-# 真实下载 + SHA-256 + 解压 + 直接安装
-java -cp "build/test-classes;build/classes;tools/spw-api.jar;tools/pf4j-3.12.0.jar;tools/kotlin-stdlib-2.4.20.jar" LiveDownloadTest
-
-# 关闭后安装 PowerShell 助手
-java -cp "build/test-classes;build/classes;tools/spw-api.jar;tools/pf4j-3.12.0.jar;tools/kotlin-stdlib-2.4.20.jar" DeferredTest
-```
+---
 
 ## 目录结构
 
+```text
+src/main/
+  java/dev/saltupdater/
+    MainPlugin.java                    插件入口、生命周期、自动检查与快捷键
+    ConfigActions.java                 配置页按钮入口
+    NativeTitlebar.java                标题栏入口桥接
+    core/
+      AppPaths.java                    逻辑/物理 workshop 路径（MSIX 兼容）
+      ModScanner.java                  扫描模组清单与 .spmod
+      Version.java                     宽松语义化版本比较
+      GitHubClient.java                GitHub Releases / 搜索 / Token 验证 / 取消令牌
+      Downloader.java                  多任务并发流式下载、进度、取消与 SHA-256
+      PackageValidator.java            .spmod / 插件 .zip 安全校验与解压
+      InstallService.java              直接安装、备份、恢复、回滚与关闭后安装
+      UpdateService.java               检查/下载/安装编排与市场安装
+      UpdateTaskStateMachine.java      更新任务状态机与异常恢复保护
+      SteamWorkshopClient.java         Steam 创意工坊只读浏览与搜索
+      ProxySupport.java                自定义代理与 Windows 系统代理检测
+      WindowBoundsStore.java           多显示器窗口位置与尺寸记忆
+      festival/                        35 个节日目录、离线农历算法与自动触发调度
+      solarterm/                       24 节气太阳黄经计算、目录与调度
+    ui/
+      ProductionWindowCoordinator.java 生产窗口统一协调器与 7 个 WindowRouter
+      *Controller.java / *State.java   主窗口、市场、已安装、详情、下载、README、设置状态层
+      Theme.java / FontCatalog.java    主题令牌、系统字体枚举与 Markdown 解析
+  kotlin/dev/saltupdater/ui/
+    UpdateTitlebarHook.kt              宿主标题栏原生入口钩子
+    compose/                           2.0.0 全量 Compose Desktop 界面实现
+      ComposeMainWindow.kt             统一主窗口（已安装 + 插件市场 + 详情）
+      ComposeSettingsWindow.kt         更新中心设置窗口
+      ComposeEasterEggSettingsWindow.kt 节日与节气彩蛋统一设置窗口
+      ComposeFestivalCatalogWindow.kt  35 个节日支持清单窗口
+      ComposeSolarTermCatalogWindow.kt 24 节气支持清单窗口
+      ComposeFestivalCardDialog.kt     沉浸式等比例缩放祝福贺卡窗口
+      ComposeTokenGuideWindow.kt       GitHub Token 中文获取与验证引导窗口
+      ComposeBackupManagerDialog.kt    备份管理与恢复弹窗
+      ComposeDownloadManagerWindow.kt  下载管理窗口
+      ComposeMarkdownView.kt           Markdown 渲染与内置图片查看器
+      ComposeWindowFactory.kt          多显示器 DPI 定位、拖拽与窗口管理
+  resources/
+    dev/saltupdater/festivals/         37 张高清节日 WebP 插画（含双图随机）
+    dev/saltupdater/solarterms/        24 张高清二十四节气 WebP 插画
+    preference_config.json             SPW 模组配置页定义
 ```
-src/main/java/dev/saltupdater/
-  MainPlugin.java             插件入口、生命周期、自动检查
-  ConfigActions.java          配置页按钮入口
-  core/
-    AppPaths.java             逻辑/物理 workshop 路径（MSIX 兼容）
-    ModScanner.java           扫描模组清单与 .spmod
-    Version.java              宽松语义化版本比较
-    GitHubClient.java         GitHub Releases / 资产选择 / 错误映射
-    Downloader.java           流式下载、进度、取消、SHA-256
-    PackageValidator.java     ZIP 安全校验与解压
-    InstallService.java       直接安装、备份、回滚、关闭后安装
-    UpdateService.java        检查/下载/安装编排、市场安装
-    SteamWorkshopClient.java  Steam 创意工坊浏览/搜索/详情（只读）
-    ProxySupport.java         设置代理 + Windows 系统代理自动检测
-    Json.java                 无第三方依赖的 JSON 读写
-  ui/
-    UpdateCenterWindow.java   更新中心窗口、页签、批量更新与各类对话框
-    MarketPanel.java          GitHub + Steam 双源插件市场
-    InstalledListPanel.java   已安装列表：搜索、分类、选中
-    PluginDetailPanel.java    右侧详情卡：版本、状态条、操作、更新日志
-    DownloadFloat.java        右下角悬浮下载指示器（进度环 + 点击取消）
-    PluginRowPanel.java       101px 列表行
-    HeroPanel.java            顶部 Hero：标题、副标题、动作按钮、页签
-    BackdropPanel.java        背景渐变、柔光斑与绸带
-    TabStrip.java             页签条与激活下划线
-    PillButton.java           56px 胶囊动作按钮
-    DetailButton.java         56px 详情主/次按钮
-    SearchBar.java            52px 搜索框与结果计数
-    FilterChip.java           44px 分类 chip
-    Theme.java                颜色、字体与设计令牌（浅色/深色）
-    Icons.java                线性矢量图标
-    ImageCache.java           市场封面异步加载
-    WindowTitleBar.java       无边框窗口标题栏
-```
 
-## 安全与隐私
+---
 
-- 插件在 Salt Player 进程内运行；Workshop 权限机制不是 OS 沙箱。本插件仅声明 `key-bindings`（快捷键）和 `class-transform`（可选标题栏原生按钮）两项按需权限，均可在启用弹窗中拒绝而不影响核心功能。
-- 只读取 `workshop/plugins` 下的清单和 `.spmod` 元数据；只写入插件自己的数据目录和用户在界面中确认的模组文件。
-- 网络请求只发给 `api.github.com`、`github.com` 和 GitHub Release 资产域名；不会上传本地曲库、模组列表或 Token。
-- Token 只保存在本机 `workshop/data/dev.saltupdater/config.json`，请勿把该文件分享给他人。
-- 安装前会校验 ZIP 路径、插件 ID、版本和可用的 SHA-256；最终安装仍需用户确认。
-- “关闭后安装”使用插件数据目录中的 PowerShell 脚本，只处理该目录下的任务文件；脚本会等待 Salt Player 退出，失败自动回滚。
+## 安全、隐私与已知限制
 
-## 已知限制
+- **权限透明**：仅声明 `key-bindings`（快捷键）和 `class-transform`（可选标题栏按钮）两项按需权限，均可在启用时拒绝而不影响核心功能。
+- **本地隐私保护**：仅读写 `workshop/plugins` 下用户确认的插件文件及插件自身数据目录；网络请求仅发往 GitHub 与 Steam 公开接口，不上传本地曲库、插件列表或 Token。Token 仅存于本机 `workshop/data/dev.saltupdater/config.json`，请勿分享该文件。
+- **安装包格式限制**：支持 GitHub Releases 中的 `.spmod` 及包含有效 `META-INF/MANIFEST.MF` 与 `classes/` 目录的插件 `.zip`；GitHub 自动生成的源码压缩包（Source code）和缺少插件清单的普通压缩包会被拒绝。
+- **版本标签要求**：GitHub Release 标签需为可比较的版本号（如 `v2.0.0`、`1.2.3`）或纯日期标签，`nightly` 等非版本标签无法参与大小比较。
+- **自更新说明**：本插件自身对应仓库为 <https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater>，支持检查与自更新；由于运行中文件通常被宿主占用，自更新会通过「关闭后安装」在退出播放器后完成替换。
 
-- 只支持 GitHub Releases 中的 `.spmod` 资产；没有 `.spmod` 的 Release 会提示手动下载。暂不支持 `.zip` / 源码包。
-- GitHub 标签需要是可比较的版本号（`v1.2.3`、`1.2.3.4` 等）；纯日期标签也可以，但 `nightly` 这类标签无法比较。
-- Steam 创意工坊在市场中只做浏览、搜索和跳转；Steam 内容必须由 Steam 客户端在“拥有 SPW + 已订阅”的前提下下载，本插件不绕过 Steam 的授权与下载机制。
-- 实验性标题栏悬浮按钮通过独立顶层窗口实现，不会修改宿主 Compose UI；如果它被宿主窗口覆盖或位置不合适，可在设置中关闭，改用 `Ctrl+Alt+U` 或托盘菜单。
-- 市场 GitHub 搜索也受 GitHub API 限额影响；搜索过多时请填写 Token。
-- 直接替换文件时，已经加载的插件类不会在运行中的 JVM 里重新加载；如果播放器仍显示旧版本，重启后生效。文件被占用时会自动转为关闭后安装。
-- 匿名 GitHub API 限额为 60 次/小时；批量检查较多模组时建议填写 Token。
-- 本插件自身的仓库是 <https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater>，因此它也可以参与自更新；但正在运行的插件文件可能被占用，更新自身时通常会走“关闭后安装”。
+---
 
-## 许可
+## 许可证
 
-本插件代码使用 MIT License。SPW Workshop API 与 PF4J 的许可信息见 `tools/` 中对应依赖及上游仓库。
-
-
+本项目代码采用 [MIT License](LICENSE) 开源。SPW Workshop API、PF4J、JNA 等第三方依赖的许可信息见 `tools/` 目录及各自上游仓库。
