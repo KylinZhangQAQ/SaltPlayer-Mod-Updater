@@ -1,7 +1,7 @@
 package dev.saltupdater;
 
+import dev.saltupdater.core.DesktopUtil;
 import dev.saltupdater.core.Host;
-import dev.saltupdater.ui.UiUtil;
 
 /** Static entry points referenced from preference_config.json. */
 public final class ConfigActions {
@@ -64,7 +64,7 @@ public final class ConfigActions {
     }
 
     public static void openProject() {
-        UiUtil.open("https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater");
+        DesktopUtil.open("https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater");
     }
 
     public static void openLogs() {
@@ -73,6 +73,6 @@ public final class ConfigActions {
             Host.toast("日志目录尚未就绪", Host.ToastType.WARNING);
             return;
         }
-        UiUtil.openFolder(plugin.paths().openableLogsDir());
+        DesktopUtil.openFolder(plugin.paths().openableLogsDir());
     }
 }

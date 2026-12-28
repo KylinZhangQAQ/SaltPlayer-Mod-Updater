@@ -71,6 +71,23 @@ public class Build {
         try (ZipFile zip = new ZipFile(output.toFile())) {
             System.out.println("entries=" + zip.size());
             zip.stream().limit(12).forEach(entry -> System.out.println("  " + entry.getName()));
+            List<String> forbidden = new ArrayList<>();
+            zip.stream().forEach(entry -> {
+                String n = entry.getName();
+                if (n.startsWith("classes/androidx/compose/")
+                        || n.startsWith("classes/org/jetbrains/skiko/")
+                        || n.startsWith("classes/kotlin/")
+                        || n.startsWith("classes/kotlinx/")
+                        || n.endsWith(".dll")
+                        || n.endsWith(".jar")) {
+                    forbidden.add(n);
+                }
+            });
+            if (!forbidden.isEmpty()) {
+                throw new IllegalStateException("Forbidden host runtime bundled into .spmod ("
+                        + forbidden.size() + " entries, first=" + forbidden.get(0) + ")");
+            }
+            System.out.println("blacklist-audit=PASS (0 forbidden Compose/Kotlin/Skiko/DLL/JAR entries)");
         }
     }
 

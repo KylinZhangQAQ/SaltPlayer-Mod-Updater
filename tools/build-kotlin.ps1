@@ -1,4 +1,6 @@
-# Compiles the small Compose entry point against the exact SPW 1.19.3 host jar.
+# Compiles Kotlin sources under src\main\kotlin strictly as compileOnly against host APIs.
+# - UpdateTitlebarHook.kt: compiles against SPW titlebar hook index + host jar
+# - ui\compose\*.kt: compiles against Salt Player 1.20.0 host fat jar (compileOnly, never bundled)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Split-Path -Parent $root
@@ -12,11 +14,37 @@ $saltui = (Get-ChildItem (Join-Path $tools 'saltui') -Filter '*.jar' | ForEach-O
 $index = Join-Path $repo 'build\spw-compose-index.jar'
 $hostJar = Join-Path $tools 'spw-host.jar'
 $classes = Join-Path $repo 'build\kotlin-classes'
-$source = Join-Path $repo 'src\main\kotlin\dev\saltupdater\ui\UpdateTitlebarHook.kt'
+$titlebarSource = Join-Path $repo 'src\main\kotlin\dev\saltupdater\ui\UpdateTitlebarHook.kt'
 if (-not (Test-Path $index)) { throw 'Compose index missing.' }
 New-Item -ItemType Directory -Force $classes | Out-Null
-$classpath = "$stdlib;$saltui;$index;$hostJar;$repo\tools\spw-api.jar;$repo\build\classes"
+
+# 1. Compile native titlebar hook (existing 1.8.1 path)
+$titlebarCp = "$stdlib;$saltui;$index;$hostJar;$repo\tools\spw-api.jar;$repo\build\classes"
 & (Join-Path $jdk 'bin\java.exe') -cp "$kotlinHome\lib\*" `
-  org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -classpath $classpath `
-  "-Xplugin=$composePlugin" -jvm-target 25 -d $classes $source
-if ($LASTEXITCODE -ne 0) { throw "kotlinc failed with exit code $LASTEXITCODE" }
+  org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -classpath $titlebarCp `
+  "-Xplugin=$composePlugin" -jvm-target 25 -d $classes $titlebarSource
+if ($LASTEXITCODE -ne 0) { throw "kotlinc (titlebar) failed with exit code $LASTEXITCODE" }
+
+# 2. Compile Compose UI infrastructure & README reader (strictly compileOnly against host 1.20.0)
+$composeDir = Join-Path $repo 'src\main\kotlin\dev\saltupdater\ui\compose'
+$composeSources = if (Test-Path $composeDir) {
+    Get-ChildItem $composeDir -Recurse -Filter '*.kt' | Select-Object -ExpandProperty FullName
+} else {
+    @()
+}
+if ($composeSources.Count -gt 0) {
+    $host120Jar = Join-Path $repo 'build\spw-120-host-compileonly.jar'
+    if (-not (Test-Path $host120Jar)) {
+        $pkg = Get-AppxPackage -Name 'Sakawish.SaltPlayerforWindows' -ErrorAction SilentlyContinue | Select-Object -First 1
+        $msixDll = if ($pkg) { Join-Path $pkg.InstallLocation 'app\ffmpeg-x64.dll' } else { $null }
+        if (-not $msixDll -or -not (Test-Path $msixDll)) {
+            throw 'Salt Player 1.20.0 host fat jar (ffmpeg-x64.dll) not found for compileOnly Compose build.'
+        }
+        Copy-Item $msixDll $host120Jar -Force
+    }
+    $composeCp = "$stdlib;$host120Jar;$repo\tools\spw-api.jar;$repo\build\classes;$classes"
+    & (Join-Path $jdk 'bin\java.exe') -cp "$kotlinHome\lib\*" `
+      org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -classpath $composeCp `
+      "-Xplugin=$composePlugin" -jvm-target 21 -d $classes @composeSources
+    if ($LASTEXITCODE -ne 0) { throw "kotlinc (compose) failed with exit code $LASTEXITCODE" }
+}

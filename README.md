@@ -4,7 +4,7 @@
 
 一个面向 **Salt Player for Windows（SPW）** 的本地插件管理工具。它会扫描 `workshop/plugins` 下的全部模组，读取每个模组清单里的 GitHub 仓库地址，检查 GitHub Releases，并提供带进度、错误码、失败原因和确认安装的一键更新流程。
 
-当前版本：**1.8.0** · [更新日志](CHANGELOG.md)
+当前版本：**2.0.0** · [更新日志](CHANGELOG.md)
 
 > **AI 声明 / AI Disclosure**  
 > 本项目的插件代码、界面、构建脚本和文档均由 AI 生成；仅使用 SPW Workshop API、PF4J 等第三方依赖。没有人工编写插件业务代码。
@@ -44,13 +44,14 @@
 - **备份管理**：可以彻底关闭备份、设置保留份数，并一键清理全部历史备份。
 - **Token 教程**：内置 GitHub Token 获取步骤，说明匿名 60 次/小时与 Token 限额差异。
 - **顶部入口**：标题栏原生按钮（需要 `class-transform` 权限）、`Ctrl+Alt+U` 全局快捷键、配置页按钮。不提供托盘图标。
+- **Compose Desktop 原生界面与安全回退（v2.0）**：默认启用 Compose Desktop 统一主窗口与各独立窗口（市场、已安装插件、详情、下载管理、设置、README），直接复用 Salt Player 1.20.0 宿主运行时并支持 4K/2K 双屏 DPI 与深浅色即时切换；同时完整保留 Swing 回退路径（异常自动回退，或通过 `-Dsaltupdater.ui.swing=true` 手动切换）。
 - **现代卡片 UI**：浅色/深色自适应，统一圆角、按钮、开关、输入框、对话框和来源徽章。
 - **网络适配**：可填 GitHub Token（提高 API 限额）、代理；代理留空时自动使用 Windows 系统代理，填 `direct` 强制直连。
 - **按需权限**：`key-bindings` 用于全局快捷键，`class-transform` 用于标题栏原生按钮；两者不可用时其余功能照常。
 
 ## 安装
 
-1. 下载 `plugin-dev.saltupdater-1.8.0.spmod`。
+1. 下载 `plugin-dev.saltupdater-2.0.0.spmod`。
 2. 打开 Salt Player → **设置 → 创意工坊 → 模组管理 → 导入模组**。
 3. 选择 `.spmod`，确认名称后导入。
 4. 在模组操作菜单选择 **启用**；按需勾选权限（`key-bindings` 用于 `Ctrl+Alt+U` 快捷键，`class-transform` 用于标题栏原生按钮；两者均不勾选时，仍可通过配置页按钮完整使用更新中心）。

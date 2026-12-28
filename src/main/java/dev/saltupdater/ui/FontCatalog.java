@@ -27,8 +27,72 @@ public final class FontCatalog {
     private static final Set<String> REGISTERED_FILES = new LinkedHashSet<>();
     private static final Map<String, String> USER_FAMILIES = new LinkedHashMap<>();
     private static final Map<String, String> REGISTERED_FAMILIES = new LinkedHashMap<>();
+    private static volatile Map<String, Path> systemFontFiles;
 
     private FontCatalog() {
+    }
+
+    /**
+     * Resolves a font family name to a local .ttf/.otf file path if available
+     * in per-user or Windows Fonts directories (for Compose Desktop font loading).
+     */
+    public static Path findFontFile(String familyName) {
+        if (familyName == null || familyName.isBlank()) {
+            return null;
+        }
+        String target = familyName.trim();
+        registerUserFonts();
+        synchronized (LOCK) {
+            for (Map.Entry<String, String> e : USER_FAMILIES.entrySet()) {
+                if (target.equalsIgnoreCase(e.getValue())) {
+                    Path p = Path.of(e.getKey());
+                    if (Files.isRegularFile(p) && isComposeSupportedFont(p)) {
+                        return p;
+                    }
+                }
+            }
+        }
+        Map<String, Path> sys = ensureSystemFontFiles();
+        Path exact = sys.get(target.toLowerCase(Locale.ROOT));
+        if (exact != null && Files.isRegularFile(exact)) {
+            return exact;
+        }
+        return null;
+    }
+
+    private static boolean isComposeSupportedFont(Path path) {
+        String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
+        return name.endsWith(".ttf") || name.endsWith(".otf");
+    }
+
+    private static Map<String, Path> ensureSystemFontFiles() {
+        Map<String, Path> cached = systemFontFiles;
+        if (cached != null) return cached;
+        Map<String, Path> map = new LinkedHashMap<>();
+        String winDir = System.getenv("WINDIR");
+        if (winDir == null || winDir.isBlank()) winDir = "C:\\Windows";
+        Path fontsDir = Path.of(winDir, "Fonts");
+        if (Files.isDirectory(fontsDir)) {
+            try (var stream = Files.list(fontsDir)) {
+                for (Path p : stream.filter(Files::isRegularFile).filter(FontCatalog::isComposeSupportedFont).toList()) {
+                    try {
+                        Font f = Font.createFont(Font.TRUETYPE_FONT, p.toFile());
+                        String fam = f.getFamily();
+                        if (fam != null && !fam.isBlank()) {
+                            map.putIfAbsent(fam.toLowerCase(Locale.ROOT), p);
+                        }
+                        String name = f.getFontName();
+                        if (name != null && !name.isBlank()) {
+                            map.putIfAbsent(name.toLowerCase(Locale.ROOT), p);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        systemFontFiles = map;
+        return map;
     }
 
     public static List<String> familyNames() {

@@ -13,16 +13,57 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
 /** Orchestrates scanning, checking, downloading and installing. */
 public final class UpdateService implements AutoCloseable {
+    public enum CheckSource {
+        AUTO_OPEN,
+        AUTO_SCHEDULE,
+        MANUAL
+    }
+
+    public enum CheckState {
+        IDLE,
+        CHECKING,
+        SUCCESS,
+        FAILED,
+        TIMEOUT,
+        CANCELLED
+    }
+
+    public static final long DEFAULT_CHECK_TIMEOUT_MS = 45_000L;
+    public static final long DEFAULT_SLEEP_JUMP_THRESHOLD_MS = 30_000L;
+    public static final long DEFAULT_INSTALL_LOCK_TIMEOUT_MS = 30_000L;
+
+    private static final class ActiveCheck {
+        final String taskId;
+        final CheckSource source;
+        final long startedAtMs;
+        final long startedAtNanos;
+        final GitHubClient.RequestCancelToken cancelToken = new GitHubClient.RequestCancelToken();
+        final CompletableFuture<Void> done = new CompletableFuture<>();
+        final AtomicBoolean finished = new AtomicBoolean(false);
+        final List<ModRow> targets;
+        volatile ScheduledFuture<?> watchdog;
+
+        ActiveCheck(String taskId, CheckSource source, List<ModRow> targets) {
+            this.taskId = taskId;
+            this.source = source;
+            this.startedAtMs = System.currentTimeMillis();
+            this.startedAtNanos = System.nanoTime();
+            this.targets = targets;
+        }
+    }
     public interface Listener {
         default void onRowChanged(ModRow row) {
         }
@@ -43,13 +84,141 @@ public final class UpdateService implements AutoCloseable {
     private final InstallService installer;
     private final BackupStore backups;
     private final IgnoreStore ignoreStore;
-    private final java.util.Set<String> activeInstalls = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    public static final int MAX_CONCURRENT_DOWNLOADS = Settings.DEFAULT_MAX_CONCURRENT_DOWNLOADS;
+
+    /**
+     * Unified dynamic download concurrency gate shared by all download entry points
+     * (single update, batch update, and market install). Supports runtime limit updates
+     * (1..10), immediate wakeup on cancellation or shutdown, and zero leaked slots.
+     */
+    private static final class DownloadConcurrencyGate {
+        private final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock(true);
+        private final java.util.concurrent.locks.Condition available = lock.newCondition();
+        private int limit;
+        private int inUse = 0;
+        private int waiting = 0;
+        private boolean closed = false;
+
+        DownloadConcurrencyGate(int initialLimit) {
+            this.limit = Settings.downloadConcurrencyClamp(initialLimit);
+        }
+
+        int limit() {
+            lock.lock();
+            try {
+                return limit;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        int inUse() {
+            lock.lock();
+            try {
+                return inUse;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        int waitingCount() {
+            lock.lock();
+            try {
+                return waiting;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void setLimit(int newLimit) {
+            int clamped = Settings.downloadConcurrencyClamp(newLimit);
+            lock.lock();
+            try {
+                this.limit = clamped;
+                available.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        boolean acquire(Downloader.CancelToken cancel) throws InterruptedException {
+            lock.lock();
+            try {
+                while (inUse >= limit && !closed && (cancel == null || !cancel.isCancelled())) {
+                    waiting++;
+                    try {
+                        available.await();
+                    } finally {
+                        waiting--;
+                    }
+                }
+                if (closed || (cancel != null && cancel.isCancelled())) {
+                    return false;
+                }
+                inUse++;
+                return true;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void release() {
+            lock.lock();
+            try {
+                if (inUse > 0) {
+                    inUse--;
+                }
+                available.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void signalAll() {
+            lock.lock();
+            try {
+                available.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void shutdown() {
+            lock.lock();
+            try {
+                closed = true;
+                available.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    private final Map<String, Object> activeInstalls = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<Void>> activeDownloads = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<Void>> activeUpdates = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<MarketInstallResult>> activeMarketInstalls = new ConcurrentHashMap<>();
+    private final Map<String, UpdateTaskStateMachine> activeTaskMachines = new ConcurrentHashMap<>();
+    private final Map<String, UpdateTaskStateMachine.Snapshot> lastTaskSnapshots = new ConcurrentHashMap<>();
+    private final DownloadConcurrencyGate downloadGate;
+    private final java.util.concurrent.locks.ReentrantLock installLock = new java.util.concurrent.locks.ReentrantLock(true);
+    private volatile long installLockTimeoutMs = DEFAULT_INSTALL_LOCK_TIMEOUT_MS;
     private final ModScanner scanner;
     private final ScheduledExecutorService pool;
+    private final ExecutorService checkPool;
+    private final ExecutorService downloadPool;
     private final List<ModRow> rows = new CopyOnWriteArrayList<>();
     private final Map<String, Downloader.CancelToken> cancels = new ConcurrentHashMap<>();
     private final Map<ModRow, Downloader.CancelToken> directCancels = new ConcurrentHashMap<>();
     private final List<InstallService.InstallResult> lastResults = new CopyOnWriteArrayList<>();
+    private final Object checkLock = new Object();
+    private final AtomicLong checkTaskSeq = new AtomicLong(0L);
+    private volatile ActiveCheck activeCheck;
+    private volatile CheckState lastCheckState = CheckState.IDLE;
+    private volatile String lastCheckTaskId = "";
+    private volatile long checkTaskTimeoutMs = DEFAULT_CHECK_TIMEOUT_MS;
+    private volatile long lastClockWallMs = System.currentTimeMillis();
+    private volatile long lastClockMonoNanos = System.nanoTime();
     private volatile boolean closed;
     private ScheduledFuture<?> dailyTask;
 
@@ -68,6 +237,28 @@ public final class UpdateService implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         });
+        AtomicInteger checkThreadSeq = new AtomicInteger(0);
+        this.checkPool = Executors.newFixedThreadPool(3, runnable -> {
+            Thread thread = new Thread(runnable, "spw-mod-checker-" + checkThreadSeq.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        });
+        this.downloadGate = new DownloadConcurrencyGate(
+                settings != null ? settings.maxConcurrentDownloads : Settings.DEFAULT_MAX_CONCURRENT_DOWNLOADS);
+        AtomicInteger dlThreadSeq = new AtomicInteger(0);
+        java.util.concurrent.ThreadPoolExecutor dlExecutor = new java.util.concurrent.ThreadPoolExecutor(
+                Settings.MAX_CONCURRENT_DOWNLOADS_LIMIT,
+                Settings.MAX_CONCURRENT_DOWNLOADS_LIMIT,
+                30L,
+                TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(),
+                runnable -> {
+                    Thread thread = new Thread(runnable, "spw-mod-downloader-" + dlThreadSeq.incrementAndGet());
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        dlExecutor.allowCoreThreadTimeOut(true);
+        this.downloadPool = dlExecutor;
     }
 
     public List<ModRow> rows() {
@@ -143,46 +334,483 @@ public final class UpdateService implements AutoCloseable {
     }
 
     public CompletableFuture<Void> checkOne(ModRow row, Listener listener) {
-        return CompletableFuture.runAsync(() -> checkInternal(row, listener), pool);
-    }
-
-    public CompletableFuture<Void> checkAll(Listener listener, boolean userInitiated) {
-        refresh();
-        List<ModRow> targets = new ArrayList<>(rows);
-        CompletableFuture<Void> done = new CompletableFuture<>();
-        if (targets.isEmpty()) {
-            notifyStatus(listener, "没有找到已安装的模组");
-            done.complete(null);
-            return done;
+        if (closed || row == null) {
+            return CompletableFuture.completedFuture(null);
         }
-        notifyStatus(listener, "正在检查 " + targets.size() + " 个模组…");
-        Semaphore semaphore = new Semaphore(3);
-        AtomicInteger remaining = new AtomicInteger(targets.size());
-        for (ModRow row : targets) {
-            pool.execute(() -> {
+        String taskId = "CHK-ONE-" + checkTaskSeq.incrementAndGet();
+        GitHubClient.RequestCancelToken token = new GitHubClient.RequestCancelToken();
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        ScheduledFuture<?> watchdog = pool.schedule(() -> {
+            if (!done.isDone()) {
+                token.cancel("single-check-timeout");
+                Log.warn("[CHECK] taskId=" + taskId + " plugin=" + (row.mod != null ? row.mod.id : "?")
+                        + " state=TIMEOUT reason=single-check-timeout");
+                done.complete(null);
+            }
+        }, Math.max(500L, Math.min(checkTaskTimeoutMs, 25_000L)), TimeUnit.MILLISECONDS);
+        try {
+            checkPool.execute(() -> {
                 try {
-                    semaphore.acquire();
-                    try {
-                        checkInternal(row, listener);
-                    } finally {
-                        semaphore.release();
-                    }
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
+                    checkInternal(row, listener, taskId, token);
                 } finally {
-                    if (remaining.decrementAndGet() == 0) {
-                        long updates = rows.stream().filter(ModRow::hasUpdate).filter(r -> !r.ignored).count();
-                        notifyStatus(listener, "检查完成：" + updates + " 个可更新");
-                        done.complete(null);
-                    }
+                    watchdog.cancel(false);
+                    done.complete(null);
                 }
             });
+        } catch (Throwable rejected) {
+            watchdog.cancel(false);
+            Log.warn("[CHECK] taskId=" + taskId + " state=FAILED reason=" + rejected.getClass().getSimpleName());
+            done.complete(null);
         }
         return done;
     }
 
+    public CompletableFuture<Void> checkAll(Listener listener, boolean userInitiated) {
+        return checkAll(listener, userInitiated ? CheckSource.MANUAL : CheckSource.AUTO_SCHEDULE);
+    }
+
+    public CompletableFuture<Void> checkAll(Listener listener, CheckSource source) {
+        CheckSource effectiveSource = source != null ? source : CheckSource.MANUAL;
+        if (closed) {
+            return CompletableFuture.completedFuture(null);
+        }
+        detectSleepResumeJumpMs();
+
+        ActiveCheck existingToCancel = null;
+        ActiveCheck task;
+        synchronized (checkLock) {
+            ActiveCheck current = activeCheck;
+            if (current != null && !current.finished.get()) {
+                long elapsedMs = (System.nanoTime() - current.startedAtNanos) / 1_000_000L;
+                boolean stale = elapsedMs >= checkTaskTimeoutMs;
+                if (effectiveSource == CheckSource.AUTO_OPEN && !stale) {
+                    Log.info("[CHECK] taskId=" + current.taskId + " source=" + effectiveSource
+                            + " action=REUSE_ACTIVE elapsedMs=" + elapsedMs);
+                    return current.done;
+                }
+                existingToCancel = current;
+            }
+        }
+        if (existingToCancel != null) {
+            finishCheckTask(existingToCancel, CheckState.CANCELLED, listener,
+                    "superseded-by-" + effectiveSource);
+        }
+
+        refresh();
+        List<ModRow> targets = new ArrayList<>(rows);
+        String taskId = "CHK-" + checkTaskSeq.incrementAndGet();
+        task = new ActiveCheck(taskId, effectiveSource, targets);
+        synchronized (checkLock) {
+            activeCheck = task;
+            lastCheckTaskId = taskId;
+            lastCheckState = CheckState.CHECKING;
+        }
+        Log.info("[CHECK] taskId=" + taskId + " source=" + effectiveSource + " state=START targets="
+                + targets.size() + " thread=" + Thread.currentThread().getName());
+
+        if (targets.isEmpty()) {
+            notifyStatus(listener, "没有找到已安装的模组");
+            finishCheckTask(task, CheckState.SUCCESS, listener, "empty-targets");
+            return task.done;
+        }
+        notifyStatus(listener, "正在检查 " + targets.size() + " 个模组…");
+
+        long timeoutMs = Math.max(200L, checkTaskTimeoutMs);
+        try {
+            task.watchdog = pool.schedule(() -> {
+                if (!task.finished.get()) {
+                    finishCheckTask(task, CheckState.TIMEOUT, listener,
+                            "watchdog-timeout-" + timeoutMs + "ms");
+                }
+            }, timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (Throwable scheduleFailed) {
+            Log.warn("[CHECK] taskId=" + taskId + " watchdog-schedule-failed=" + scheduleFailed.getMessage());
+        }
+
+        AtomicInteger remaining = new AtomicInteger(targets.size());
+        AtomicInteger errorCount = new AtomicInteger(0);
+        for (ModRow row : targets) {
+            try {
+                checkPool.execute(() -> {
+                    try {
+                        if (!task.cancelToken.isCancelled() && !task.finished.get()) {
+                            checkInternal(row, listener, taskId, task.cancelToken);
+                            if (row.status == ModRow.Status.ERROR) {
+                                errorCount.incrementAndGet();
+                            }
+                        }
+                    } catch (Throwable unexpected) {
+                        errorCount.incrementAndGet();
+                        Log.warn("[CHECK] taskId=" + taskId + " plugin=" + (row.mod != null ? row.mod.id : "?")
+                                + " unexpected=" + unexpected.getClass().getSimpleName());
+                    } finally {
+                        if (remaining.decrementAndGet() == 0) {
+                            CheckState finalState = task.cancelToken.isCancelled()
+                                    ? CheckState.CANCELLED
+                                    : (errorCount.get() == targets.size() ? CheckState.FAILED : CheckState.SUCCESS);
+                            finishCheckTask(task, finalState, listener,
+                                    finalState == CheckState.FAILED ? "all-targets-failed" : "all-targets-done");
+                        }
+                    }
+                });
+            } catch (Throwable rejected) {
+                errorCount.incrementAndGet();
+                Log.warn("[CHECK] taskId=" + taskId + " submit-rejected=" + rejected.getClass().getSimpleName());
+                if (remaining.decrementAndGet() == 0) {
+                    finishCheckTask(task, CheckState.FAILED, listener, "executor-rejected");
+                }
+            }
+        }
+        return task.done;
+    }
+
+    private void finishCheckTask(ActiveCheck task, CheckState terminalState, Listener listener, String reason) {
+        if (task == null || !task.finished.compareAndSet(false, true)) {
+            return;
+        }
+        ScheduledFuture<?> wd = task.watchdog;
+        if (wd != null) {
+            wd.cancel(false);
+        }
+        if (terminalState == CheckState.TIMEOUT || terminalState == CheckState.CANCELLED) {
+            task.cancelToken.cancel(reason);
+            // Reset any rows still stuck in CHECKING so UI never shows eternal CHECKING state
+            for (ModRow row : task.targets) {
+                if (row != null && row.status == ModRow.Status.CHECKING) {
+                    UpdateError err = terminalState == CheckState.TIMEOUT
+                            ? UpdateError.of("NET-TIMEOUT", "检查更新超时（网络或系统休眠中断）", "请检查网络连接或代理后重新点击检查更新。")
+                            : UpdateError.of("CHECK-CANCELLED", "检查已取消", "可以随时重新点击检查更新。");
+                    row.mutate(r -> {
+                        r.status = ModRow.Status.ERROR;
+                        r.error = err;
+                        r.message = err.userMessage();
+                        r.checkedAt = System.currentTimeMillis();
+                    });
+                    notifyRow(listener, row);
+                }
+            }
+        }
+        long elapsedMs = (System.nanoTime() - task.startedAtNanos) / 1_000_000L;
+        synchronized (checkLock) {
+            if (activeCheck == task) {
+                activeCheck = null;
+            }
+            lastCheckState = terminalState;
+        }
+        long updates = rows.stream().filter(ModRow::hasUpdate).filter(r -> !r.ignored).count();
+        if (terminalState == CheckState.TIMEOUT) {
+            notifyStatus(listener, "检查超时，已自动释放状态（可重新检查）");
+        } else if (terminalState == CheckState.CANCELLED) {
+            notifyStatus(listener, "检查已取消");
+        } else {
+            notifyStatus(listener, "检查完成：" + updates + " 个可更新");
+        }
+        Log.info("[CHECK] taskId=" + task.taskId + " source=" + task.source + " state=" + terminalState
+                + " reason=" + reason + " elapsedMs=" + elapsedMs + " updates=" + updates
+                + " resetAt=" + System.currentTimeMillis() + " thread=" + Thread.currentThread().getName());
+        task.done.complete(null);
+    }
+
+    /**
+     * Cancels any currently running check-all task immediately, disconnecting its
+     * in-flight HTTP connections and completing its future cleanly.
+     */
+    public boolean cancelActiveCheck(String reason) {
+        ActiveCheck current = activeCheck;
+        if (current == null || current.finished.get()) {
+            return false;
+        }
+        finishCheckTask(current, CheckState.CANCELLED, NONE,
+                (reason == null || reason.isBlank()) ? "manual-cancel" : reason);
+        return true;
+    }
+
+    /**
+     * Detects Windows sleep/hibernate resume via wall-clock vs monotonic-clock divergence.
+     * When a jump exceeds {@link #DEFAULT_SLEEP_JUMP_THRESHOLD_MS}, clears cached proxy
+     * state and cancels any stale pre-sleep check task so post-resume UI never stays stuck.
+     *
+     * @return detected jump in ms (> 0 if sleep/resume detected), or 0 otherwise.
+     */
+    public long detectSleepResumeJumpMs() {
+        return detectSleepResumeJumpMs(System.currentTimeMillis(), System.nanoTime());
+    }
+
+    /** Package/test hook allowing deterministic sleep-resume clock-jump simulation. */
+    public long detectSleepResumeJumpMs(long nowWallMs, long nowMonoNanos) {
+        long wallDelta = nowWallMs - lastClockWallMs;
+        long monoDelta = (nowMonoNanos - lastClockMonoNanos) / 1_000_000L;
+        lastClockWallMs = nowWallMs;
+        lastClockMonoNanos = nowMonoNanos;
+        long jumpMs = wallDelta - monoDelta;
+        if (jumpMs > DEFAULT_SLEEP_JUMP_THRESHOLD_MS) {
+            ProxySupport.clearCache();
+            ActiveCheck stale = activeCheck;
+            String staleId = stale != null ? stale.taskId : "none";
+            Log.warn("[CHECK] detected system sleep/resume clockJump=" + jumpMs
+                    + "ms staleTaskId=" + staleId + " -> clearing proxy cache & recovering stale check");
+            if (stale != null && !stale.finished.get()) {
+                finishCheckTask(stale, CheckState.CANCELLED, NONE, "system-sleep-resume-" + jumpMs + "ms");
+            }
+            return jumpMs;
+        }
+        return 0L;
+    }
+
+    public boolean isCheckInFlight() {
+        ActiveCheck current = activeCheck;
+        return current != null && !current.finished.get();
+    }
+
+    public String activeCheckTaskId() {
+        ActiveCheck current = activeCheck;
+        return (current != null && !current.finished.get()) ? current.taskId : "";
+    }
+
+    public CheckState lastCheckState() {
+        return lastCheckState;
+    }
+
+    public String lastCheckTaskId() {
+        return lastCheckTaskId;
+    }
+
+    public void setCheckTaskTimeoutMsForTest(long timeoutMs) {
+        this.checkTaskTimeoutMs = Math.max(100L, timeoutMs);
+    }
+
+    public boolean isCheckPoolShutdown() {
+        return checkPool.isShutdown();
+    }
+
+    /**
+     * Downloads a plugin package on the dedicated bounded {@code downloadPool} (up to
+     * {@link #MAX_CONCURRENT_DOWNLOADS} simultaneous plugin downloads), deduplicating
+     * concurrent triggers for the same plugin ID while allowing different plugins to
+     * download truly in parallel.
+     */
     public CompletableFuture<Void> download(ModRow row, Listener listener) {
-        return CompletableFuture.runAsync(() -> downloadInternal(row, listener), pool);
+        if (closed || row == null || row.mod == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        String pluginId = row.mod.id;
+        CompletableFuture<Void> created = new CompletableFuture<>();
+        CompletableFuture<Void> existing = activeDownloads.putIfAbsent(pluginId, created);
+        if (existing != null) {
+            return existing;
+        }
+        UpdateTaskStateMachine sm = beginTask(pluginId);
+        try {
+            downloadPool.execute(() -> {
+                try {
+                    downloadInternal(row, listener, sm);
+                } catch (Throwable unexpected) {
+                    UpdateError err = UpdateError.of("DL-UNEXPECTED",
+                            "下载任务异常: " + unexpected.getMessage(), "请重试或查看日志。", unexpected);
+                    sm.transition(UpdateTaskStateMachine.Stage.FAILED, "DOWNLOAD_FAILED", err.userMessage(), err, unexpected);
+                    row.mutate(r -> {
+                        r.status = ModRow.Status.ERROR;
+                        r.error = err;
+                        r.message = err.userMessage();
+                    });
+                    notifyRow(listener, row);
+                } finally {
+                    activeDownloads.remove(pluginId, created);
+                    finishTask(pluginId, sm);
+                    created.complete(null);
+                }
+            });
+        } catch (Throwable rejected) {
+            UpdateError err = UpdateError.of("DL-REJECTED",
+                    "下载任务提交失败: " + rejected.getMessage(), "请稍后重试。", rejected);
+            sm.transition(UpdateTaskStateMachine.Stage.FAILED, "DOWNLOAD_FAILED", err.userMessage(), err, rejected);
+            row.mutate(r -> {
+                r.status = ModRow.Status.ERROR;
+                r.error = err;
+                r.message = err.userMessage();
+            });
+            notifyRow(listener, row);
+            activeDownloads.remove(pluginId, created);
+            finishTask(pluginId, sm);
+            created.complete(null);
+        }
+        return created;
+    }
+
+    public int maxConcurrentDownloads() {
+        return downloadGate.limit();
+    }
+
+    public void setMaxConcurrentDownloads(int limit) {
+        int clamped = Settings.downloadConcurrencyClamp(limit);
+        if (settings != null) {
+            settings.maxConcurrentDownloads = clamped;
+        }
+        downloadGate.setLimit(clamped);
+    }
+
+    public int inFlightNetworkDownloads() {
+        return downloadGate.inUse();
+    }
+
+    public int queuedDownloadCount() {
+        return downloadGate.waitingCount();
+    }
+
+    public int activeDownloadCount() {
+        return activeDownloads.size() + activeUpdates.size() + activeMarketInstalls.size();
+    }
+
+    public int activeUpdateCount() {
+        return activeUpdates.size();
+    }
+
+    public int activeInstallCount() {
+        return activeInstalls.size();
+    }
+
+    public boolean isAnyUpdateOrDownloadActive() {
+        return !activeDownloads.isEmpty() || !activeUpdates.isEmpty()
+                || !activeMarketInstalls.isEmpty() || !activeInstalls.isEmpty();
+    }
+
+    public boolean isInstallLockHeld() {
+        return installLock.isLocked();
+    }
+
+    public void setInstallLockTimeoutMsForTest(long timeoutMs) {
+        this.installLockTimeoutMs = Math.max(50L, timeoutMs);
+    }
+
+    /** Test hook: runs {@code action} while legitimately holding the install lock on the caller thread. */
+    public void runWithInstallLockForTest(Runnable action) {
+        installLock.lock();
+        try {
+            if (action != null) {
+                action.run();
+            }
+        } finally {
+            installLock.unlock();
+        }
+    }
+
+    public UpdateTaskStateMachine.Snapshot taskSnapshot(String pluginId) {
+        if (pluginId == null) return null;
+        UpdateTaskStateMachine live = activeTaskMachines.get(pluginId);
+        if (live != null) {
+            return live.snapshot();
+        }
+        return lastTaskSnapshots.get(pluginId);
+    }
+
+    public boolean isTaskActive(String pluginId) {
+        return pluginId != null && activeTaskMachines.containsKey(pluginId);
+    }
+
+    private UpdateTaskStateMachine beginTask(String pluginId) {
+        UpdateTaskStateMachine sm = new UpdateTaskStateMachine(pluginId);
+        activeTaskMachines.put(pluginId, sm);
+        lastTaskSnapshots.put(pluginId, sm.snapshot());
+        return sm;
+    }
+
+    private void finishTask(String pluginId, UpdateTaskStateMachine sm) {
+        if (sm == null) return;
+        sm.recordEvent("UPDATE_CLEANED", "cleanup-complete stage=" + sm.stage(), null);
+        lastTaskSnapshots.put(pluginId, sm.snapshot());
+        activeTaskMachines.remove(pluginId, sm);
+    }
+
+    /**
+     * Unified download -> validate -> install pipeline for single-plugin and batch updates.
+     *
+     * <p>Deduplicates concurrent requests for the same plugin ID, strictly gates installation on
+     * {@link ModRow.Status#DOWNLOADED} with an existing validated package file (never overwriting
+     * download failures with {@code INS-NO-FILE}), and serializes the final install phase via
+     * timed {@link java.util.concurrent.locks.ReentrantLock} so concurrent batch downloads install
+     * safely one by one without risking permanent deadlock.</p>
+     */
+    public CompletableFuture<Void> downloadAndInstall(ModRow row, Listener listener) {
+        if (closed || row == null || row.mod == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        String pluginId = row.mod.id;
+        CompletableFuture<Void> created = new CompletableFuture<>();
+        CompletableFuture<Void> existing = activeUpdates.putIfAbsent(pluginId, created);
+        if (existing != null) {
+            return existing;
+        }
+        UpdateTaskStateMachine sm = beginTask(pluginId);
+        try {
+            downloadPool.execute(() -> {
+                try {
+                    if (closed) {
+                        sm.transition(UpdateTaskStateMachine.Stage.CANCELLED, "UPDATE_CANCELLED", "service-closed");
+                        return;
+                    }
+                    // Clear stale error from any previous attempt before starting download
+                    row.mutate(r -> r.error = null);
+                    downloadInternal(row, listener, sm);
+                    if (closed) {
+                        sm.transition(UpdateTaskStateMachine.Stage.CANCELLED, "UPDATE_CANCELLED", "service-closed");
+                        return;
+                    }
+                    // Strict gate: never enter install if download failed, was cancelled, or did not reach DOWNLOADED
+                    if (row.status != ModRow.Status.DOWNLOADED) {
+                        return;
+                    }
+                    Path pkg = row.downloaded;
+                    if (pkg == null || !Files.isRegularFile(pkg)) {
+                        UpdateError missing = UpdateError.of(
+                                "INS-NO-FILE",
+                                "下载已完成但安装包文件不存在",
+                                "请检查下载目录权限或杀毒软件隔离记录后重试。"
+                        );
+                        sm.transition(UpdateTaskStateMachine.Stage.FAILED, "INSTALL_FAILED", missing.userMessage(), missing, null);
+                        row.mutate(r -> {
+                            r.status = ModRow.Status.ERROR;
+                            r.error = missing;
+                            r.message = missing.userMessage();
+                        });
+                        notifyRow(listener, row);
+                        return;
+                    }
+                    installInternal(row, listener, sm);
+                } catch (Throwable unexpected) {
+                    UpdateError err = UpdateError.of("UPD-UNEXPECTED",
+                            "更新流程异常: " + unexpected.getMessage(), "查看日志并重试。", unexpected);
+                    sm.transition(UpdateTaskStateMachine.Stage.FAILED, "UPDATE_FAILED", err.userMessage(), err, unexpected);
+                    row.mutate(r -> {
+                        r.status = ModRow.Status.ERROR;
+                        r.error = err;
+                        r.message = err.userMessage();
+                    });
+                    notifyRow(listener, row);
+                } finally {
+                    activeUpdates.remove(pluginId, created);
+                    finishTask(pluginId, sm);
+                    created.complete(null);
+                }
+            });
+        } catch (Throwable rejected) {
+            UpdateError err = UpdateError.of("UPD-REJECTED",
+                    "更新任务提交失败: " + rejected.getMessage(), "请稍后重试。", rejected);
+            sm.transition(UpdateTaskStateMachine.Stage.FAILED, "UPDATE_FAILED", err.userMessage(), err, rejected);
+            row.mutate(r -> {
+                r.status = ModRow.Status.ERROR;
+                r.error = err;
+                r.message = err.userMessage();
+            });
+            notifyRow(listener, row);
+            activeUpdates.remove(pluginId, created);
+            finishTask(pluginId, sm);
+            created.complete(null);
+        }
+        return created;
+    }
+
+    public boolean isUpdateInFlight(String pluginId) {
+        return pluginId != null && activeUpdates.containsKey(pluginId);
     }
 
     public List<BackupEntry> backupEntries() {
@@ -208,8 +836,23 @@ public final class UpdateService implements AutoCloseable {
                 "restore-" + entry.oldVersion(), "恢复 " + entry.oldVersion(),
                 "", "", false, "", Version.parse(entry.oldVersion()), List.of());
         return CompletableFuture.supplyAsync(() -> {
-            activeInstalls.add(row.mod.id);
+            Object installToken = new Object();
+            boolean lockAcquired = false;
             try {
+                lockAcquired = installLock.tryLock(installLockTimeoutMs, TimeUnit.MILLISECONDS);
+                if (!lockAcquired) {
+                    UpdateError timeoutErr = UpdateError.of("INS-LOCK-TIMEOUT",
+                            "等待安装锁超时，无法执行恢复备份", "请稍后重试。");
+                    row.mutate(r -> {
+                        r.status = ModRow.Status.ERROR;
+                        r.error = timeoutErr;
+                        r.message = timeoutErr.userMessage();
+                    });
+                    notifyRow(listener, row);
+                    return new InstallService.InstallOutcome(InstallService.Status.FAILED,
+                            timeoutErr.userMessage(), timeoutErr, null, "");
+                }
+                activeInstalls.put(row.mod.id, installToken);
                 row.status = ModRow.Status.INSTALLING;
                 row.message = "正在恢复 " + entry.oldVersion() + "…";
                 notifyRow(listener, row);
@@ -238,20 +881,67 @@ public final class UpdateService implements AutoCloseable {
                 }
                 notifyRow(listener, row);
                 return outcome;
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                UpdateError err = UpdateError.of("INS-CANCELLED", "恢复备份已取消", "");
+                return new InstallService.InstallOutcome(InstallService.Status.FAILED, err.userMessage(), err, null, "");
             } finally {
-                activeInstalls.remove(row.mod.id);
+                activeInstalls.remove(row.mod.id, installToken);
+                if (lockAcquired) {
+                    installLock.unlock();
+                }
             }
         }, pool);
     }
 
     public CompletableFuture<Void> install(ModRow row, Listener listener) {
-        return CompletableFuture.runAsync(() -> installInternal(row, listener), pool);
+        if (closed || row == null || row.mod == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        String pluginId = row.mod.id;
+        CompletableFuture<Void> created = new CompletableFuture<>();
+        CompletableFuture<Void> existing = activeUpdates.putIfAbsent(pluginId, created);
+        if (existing != null) {
+            return existing;
+        }
+        UpdateTaskStateMachine sm = beginTask(pluginId);
+        try {
+            pool.execute(() -> {
+                try {
+                    installInternal(row, listener, sm);
+                } finally {
+                    activeUpdates.remove(pluginId, created);
+                    finishTask(pluginId, sm);
+                    created.complete(null);
+                }
+            });
+        } catch (Throwable rejected) {
+            UpdateError err = UpdateError.of("INS-REJECTED",
+                    "安装任务提交失败: " + rejected.getMessage(), "请稍后重试。", rejected);
+            sm.transition(UpdateTaskStateMachine.Stage.FAILED, "INSTALL_FAILED", err.userMessage(), err, rejected);
+            row.mutate(r -> {
+                r.status = ModRow.Status.ERROR;
+                r.error = err;
+                r.message = err.userMessage();
+            });
+            notifyRow(listener, row);
+            activeUpdates.remove(pluginId, created);
+            finishTask(pluginId, sm);
+            created.complete(null);
+        }
+        return created;
     }
 
     private void checkInternal(ModRow row, Listener listener) {
-        if (closed) {
+        checkInternal(row, listener, "CHK-DIRECT", null);
+    }
+
+    private void checkInternal(ModRow row, Listener listener, String taskId,
+                               GitHubClient.RequestCancelToken cancelToken) {
+        if (closed || (cancelToken != null && cancelToken.isCancelled())) {
             return;
         }
+        long reqStartNanos = System.nanoTime();
         row.status = ModRow.Status.CHECKING;
         row.message = "正在读取 GitHub Release…";
         row.error = null;
@@ -281,8 +971,10 @@ public final class UpdateService implements AutoCloseable {
             }
             row.repo = repo;
             row.repoUrl = repo.htmlUrl();
-            Log.info("检查 " + row.mod.id + " -> " + repo.slug());
-            ReleaseInfo release = github.latestRelease(row.mod, repo);
+            Log.info("[CHECK] taskId=" + taskId + " plugin=" + row.mod.id + " repo=" + repo.slug()
+                    + " state=HTTP_START thread=" + Thread.currentThread().getName());
+            ReleaseInfo release = github.latestRelease(row.mod, repo, cancelToken);
+            long reqElapsedMs = (System.nanoTime() - reqStartNanos) / 1_000_000L;
             Version current = row.mod.parsedVersion();
             if (current == null) {
                 throw UpdateError.of("VER-INVALID",
@@ -300,39 +992,62 @@ public final class UpdateService implements AutoCloseable {
                 row.status = ModRow.Status.UP_TO_DATE;
                 row.message = "已是最新版本（" + current.display() + "）";
             }
+            Log.info("[CHECK] taskId=" + taskId + " plugin=" + row.mod.id + " state=HTTP_DONE elapsedMs="
+                    + reqElapsedMs + " result=" + row.status);
         } catch (UpdateError error) {
+            long reqElapsedMs = (System.nanoTime() - reqStartNanos) / 1_000_000L;
             row.status = ModRow.Status.ERROR;
             row.error = error;
             row.message = error.userMessage();
             row.checkedAt = System.currentTimeMillis();
-            Log.warn("检查失败 " + row.mod.id + ": " + error.copyText());
+            Log.warn("[CHECK] taskId=" + taskId + " plugin=" + row.mod.id + " state=HTTP_ERROR code="
+                    + error.code() + " elapsedMs=" + reqElapsedMs + " msg=" + error.userMessage());
         } catch (Throwable failure) {
+            long reqElapsedMs = (System.nanoTime() - reqStartNanos) / 1_000_000L;
             row.status = ModRow.Status.ERROR;
             row.error = UpdateError.of("CHECK-UNEXPECTED", "检查更新时发生异常: " + failure.getMessage(),
                     "查看日志并重试。", failure);
             row.message = row.error.userMessage();
             row.checkedAt = System.currentTimeMillis();
-            Log.error("检查异常 " + row.mod.id, failure);
+            Log.error("[CHECK] taskId=" + taskId + " plugin=" + row.mod.id + " state=UNEXPECTED elapsedMs="
+                    + reqElapsedMs, failure);
         }
         notifyRow(listener, row);
     }
 
-    private void downloadInternal(ModRow row, Listener listener) {
+    private void downloadInternal(ModRow row, Listener listener, UpdateTaskStateMachine sm) {
         if (closed) {
+            if (sm != null) {
+                sm.transition(UpdateTaskStateMachine.Stage.CANCELLED, "UPDATE_CANCELLED", "service-closed");
+            }
             return;
         }
         if (row.release == null) {
             checkInternal(row, listener);
-        }
-        if (row.release == null || row.error != null
-                || row.status == ModRow.Status.ERROR || row.status == ModRow.Status.NO_REPO) {
-            return;
+            if (row.release == null || row.error != null
+                    || row.status == ModRow.Status.ERROR || row.status == ModRow.Status.NO_REPO) {
+                if (sm != null) {
+                    sm.transition(UpdateTaskStateMachine.Stage.FAILED, "DOWNLOAD_FAILED",
+                            row.message != null ? row.message : "check-failed", row.error, null);
+                }
+                return;
+            }
+        } else {
+            // Retrying download for a row whose release is already known: clear any stale ERROR
+            // from a prior failed download/install so the retry is never silently aborted.
+            row.mutate(r -> r.error = null);
         }
         if (row.downloaded != null && Files.isRegularFile(row.downloaded)) {
             try {
+                if (sm != null) {
+                    sm.transition(UpdateTaskStateMachine.Stage.VERIFYING, "PACKAGE_VERIFYING", "reusing-memory-package");
+                }
                 validator.validate(row.downloaded, row.mod, row.release);
                 row.status = ModRow.Status.DOWNLOADED;
                 row.message = "安装包已存在，等待确认安装";
+                if (sm != null) {
+                    sm.transition(UpdateTaskStateMachine.Stage.READY_TO_INSTALL, "PACKAGE_VERIFIED", row.downloaded.getFileName().toString());
+                }
                 notifyRow(listener, row);
                 return;
             } catch (UpdateError ignored) {
@@ -344,6 +1059,9 @@ public final class UpdateService implements AutoCloseable {
         Path existing = paths.downloadsDir.resolve(fileName(row));
         if (Files.isRegularFile(existing)) {
             try {
+                if (sm != null && sm.stage() == UpdateTaskStateMachine.Stage.IDLE) {
+                    sm.transition(UpdateTaskStateMachine.Stage.VERIFYING, "PACKAGE_VERIFYING", "reusing-cached-package");
+                }
                 validator.validate(existing, row.mod, row.release);
                 row.downloaded = existing;
                 row.status = ModRow.Status.DOWNLOADED;
@@ -351,6 +1069,9 @@ public final class UpdateService implements AutoCloseable {
                 row.done = 0;
                 row.total = 0;
                 row.message = "复用已下载安装包，无需重新下载";
+                if (sm != null) {
+                    sm.transition(UpdateTaskStateMachine.Stage.READY_TO_INSTALL, "PACKAGE_VERIFIED", existing.getFileName().toString());
+                }
                 notifyRow(listener, row);
                 Log.info("复用已下载安装包: " + existing);
                 return;
@@ -360,54 +1081,140 @@ public final class UpdateService implements AutoCloseable {
         }
         Downloader.CancelToken cancel = new Downloader.CancelToken();
         cancels.put(row.mod.id, cancel);
+        boolean slotAcquired = false;
         try {
             AssetInfo asset = github.selectAsset(row.release, row.mod);
             row.asset = asset;
             Path target = paths.downloadsDir.resolve(fileName(row));
-            row.status = ModRow.Status.DOWNLOADING;
-            row.message = "正在下载 " + asset.name();
-            row.percent = 0;
-            row.done = 0;
-            row.total = asset.size();
+            if (downloadGate.inUse() >= downloadGate.limit()) {
+                if (sm != null) {
+                    sm.transition(UpdateTaskStateMachine.Stage.QUEUED, "UPDATE_QUEUED", "waiting-for-download-slot");
+                }
+                row.mutate(r -> {
+                    r.status = ModRow.Status.DOWNLOADING;
+                    r.message = "排队等待下载…";
+                    r.percent = 0;
+                    r.done = 0;
+                    r.total = asset.size();
+                });
+                notifyRow(listener, row);
+            }
+            slotAcquired = downloadGate.acquire(cancel);
+            if (!slotAcquired) {
+                if (cancel.isCancelled()) {
+                    throw UpdateError.of("DL-CANCELLED", "下载已取消", "");
+                }
+                if (sm != null) {
+                    sm.transition(UpdateTaskStateMachine.Stage.CANCELLED, "UPDATE_CANCELLED", "gate-closed");
+                }
+                return;
+            }
+            if (sm != null) {
+                sm.transition(UpdateTaskStateMachine.Stage.DOWNLOADING, "DOWNLOAD_STARTED", asset.name());
+            }
+            row.mutate(r -> {
+                r.status = ModRow.Status.DOWNLOADING;
+                r.message = "正在下载 " + asset.name();
+                r.percent = 0;
+                r.done = 0;
+                r.total = asset.size();
+            });
             notifyRow(listener, row);
             Log.info("开始下载 " + asset.name() + " -> " + target);
-            Path downloaded = downloader.download(asset, target, progress -> {
-                row.percent = progress.percent();
-                row.done = progress.done();
-                row.total = progress.total();
-                row.bytesPerSecond = progress.bytesPerSecond();
-                row.message = "正在下载 " + progress.humanBytes() + " / " + progress.humanTotal();
-                notifyProgress(listener, row, progress);
-            }, cancel);
+            Path downloaded;
+            try {
+                downloaded = downloader.download(asset, target, progress -> {
+                    row.mutate(r -> {
+                        r.percent = progress.percent();
+                        r.done = progress.done();
+                        r.total = progress.total();
+                        r.bytesPerSecond = progress.bytesPerSecond();
+                        r.message = "正在下载 " + progress.humanBytes() + " / " + progress.humanTotal();
+                    });
+                    notifyProgress(listener, row, progress);
+                }, cancel);
+            } finally {
+                if (slotAcquired) {
+                    downloadGate.release();
+                    slotAcquired = false;
+                }
+            }
+            if (sm != null) {
+                sm.transition(UpdateTaskStateMachine.Stage.VERIFYING, "DOWNLOAD_COMPLETED", downloaded.getFileName().toString());
+            }
             validator.validate(downloaded, row.mod, row.release);
-            row.downloaded = downloaded;
-            row.percent = 100;
-            row.done = Files.size(downloaded);
-            row.total = row.done;
-            row.status = ModRow.Status.DOWNLOADED;
-            row.message = "下载完成（" + human(row.done) + "），等待确认安装";
+            long downloadedSize = Files.size(downloaded);
+            if (sm != null) {
+                sm.transition(UpdateTaskStateMachine.Stage.READY_TO_INSTALL, "PACKAGE_VERIFIED",
+                        downloaded.getFileName() + " (" + downloadedSize + "B)");
+            }
+            row.mutate(r -> {
+                r.downloaded = downloaded;
+                r.percent = 100;
+                r.done = downloadedSize;
+                r.total = downloadedSize;
+                r.status = ModRow.Status.DOWNLOADED;
+                r.message = "下载完成（" + human(downloadedSize) + "），等待确认安装";
+            });
             notifyRow(listener, row);
         } catch (UpdateError error) {
             if (cancel.isCancelled() || "DL-CANCELLED".equals(error.code())) {
-                row.status = ModRow.Status.CANCELLED;
-                row.message = "下载已取消";
-                row.error = null;
+                if (sm != null) {
+                    sm.transition(UpdateTaskStateMachine.Stage.CANCELLED, "UPDATE_CANCELLED", error.userMessage());
+                }
+                row.mutate(r -> {
+                    r.status = ModRow.Status.CANCELLED;
+                    r.message = "下载已取消";
+                    r.error = null;
+                });
             } else {
-                row.status = ModRow.Status.ERROR;
-                row.error = error;
-                row.message = error.userMessage();
+                boolean isTimeout = error.code() != null && error.code().contains("TIMEOUT");
+                if (sm != null) {
+                    sm.transition(isTimeout ? UpdateTaskStateMachine.Stage.TIMED_OUT : UpdateTaskStateMachine.Stage.FAILED,
+                            isTimeout ? "UPDATE_TIMEOUT" : "DOWNLOAD_FAILED",
+                            error.code() + ": " + error.userMessage(), error, null);
+                }
+                row.mutate(r -> {
+                    r.status = ModRow.Status.ERROR;
+                    r.error = error;
+                    r.message = error.userMessage();
+                });
                 Log.warn("下载失败 " + row.mod.id + ": " + error.copyText());
             }
             notifyRow(listener, row);
         } catch (Throwable failure) {
-            row.status = ModRow.Status.ERROR;
-            row.error = UpdateError.of("DL-UNEXPECTED", "下载时发生异常: " + failure.getMessage(),
+            if (slotAcquired) {
+                downloadGate.release();
+                slotAcquired = false;
+            }
+            if (failure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+                if (sm != null) {
+                    sm.transition(UpdateTaskStateMachine.Stage.CANCELLED, "UPDATE_CANCELLED", "interrupted");
+                }
+                row.mutate(r -> {
+                    r.status = ModRow.Status.CANCELLED;
+                    r.message = "下载已取消";
+                    r.error = null;
+                });
+                notifyRow(listener, row);
+                return;
+            }
+            UpdateError unexpected = UpdateError.of("DL-UNEXPECTED", "下载时发生异常: " + failure.getMessage(),
                     "查看日志并重试。", failure);
-            row.message = row.error.userMessage();
+            if (sm != null) {
+                sm.transition(UpdateTaskStateMachine.Stage.FAILED, "DOWNLOAD_FAILED", unexpected.userMessage(), unexpected, failure);
+            }
+            row.mutate(r -> {
+                r.status = ModRow.Status.ERROR;
+                r.error = unexpected;
+                r.message = unexpected.userMessage();
+            });
             notifyRow(listener, row);
             Log.error("下载异常 " + row.mod.id, failure);
         } finally {
-            cancels.remove(row.mod.id);
+            // Instance-bound removal: never delete a newer download's cancel token
+            cancels.remove(row.mod.id, cancel);
         }
     }
 
@@ -431,8 +1238,20 @@ public final class UpdateService implements AutoCloseable {
     public CompletableFuture<MarketInstallResult> installFromRepo(GitHubRepoItem item,
                                                                   ReleaseInfo selectedRelease,
                                                                   Listener listener) {
-        return CompletableFuture.supplyAsync(() -> {
+        if (closed || item == null) {
+            return CompletableFuture.failedFuture(UpdateError.of("MARKET-CLOSED", "更新服务已关闭", ""));
+        }
+        String marketKey = (item.fullName() != null ? item.fullName() : item.name()).toLowerCase(java.util.Locale.ROOT);
+        CompletableFuture<MarketInstallResult> created = new CompletableFuture<>();
+        CompletableFuture<MarketInstallResult> existingFuture = activeMarketInstalls.putIfAbsent(marketKey, created);
+        if (existingFuture != null) {
+            return existingFuture;
+        }
+        try {
+            downloadPool.execute(() -> {
             ModRow progressRow = null;
+            Downloader.CancelToken marketToken = null;
+            ModRow activeProgressRowRef = null;
             try {
                 ModInfo probe = new ModInfo("market." + item.name(), item.name(), "0.0.0",
                         item.owner(), "", item.htmlUrl(), item.name() + "-market", null, null, true, false);
@@ -458,16 +1277,32 @@ public final class UpdateService implements AutoCloseable {
                                 .replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_"));
                 listener.onStatus("正在下载 " + item.fullName() + " " + release.displayVersion() + "…");
                 final ModRow activeProgressRow = progressRow;
-                Downloader.CancelToken marketToken = new Downloader.CancelToken();
+                activeProgressRowRef = activeProgressRow;
+                marketToken = new Downloader.CancelToken();
                 directCancels.put(activeProgressRow, marketToken);
                 Path downloaded = target;
+                boolean needNetworkDownload = true;
                 if (Files.isRegularFile(target)) {
                     try {
                         validator.inspectNew(target, release);
                         listener.onStatus("复用已下载安装包 " + target.getFileName());
                         Log.info("市场安装复用已下载安装包: " + target);
+                        needNetworkDownload = false;
                     } catch (UpdateError invalid) {
                         Log.warn("市场已有下载包无效，重新下载: " + invalid.copyText());
+                    }
+                }
+                if (needNetworkDownload) {
+                    if (downloadGate.inUse() >= downloadGate.limit()) {
+                        activeProgressRow.message = "排队等待下载…";
+                        listener.onRowChanged(activeProgressRow);
+                        listener.onStatus("排队等待下载 " + item.fullName() + "…");
+                    }
+                    boolean marketSlot = downloadGate.acquire(marketToken);
+                    if (!marketSlot) {
+                        throw UpdateError.of("DL-CANCELLED", "下载已取消", "");
+                    }
+                    try {
                         downloaded = downloader.download(asset, target, progress -> {
                             listener.onProgress(activeProgressRow, progress);
                             if (progress.percent() >= 0) {
@@ -476,18 +1311,11 @@ public final class UpdateService implements AutoCloseable {
                                 listener.onStatus("下载中 · " + progress.humanBytes());
                             }
                         }, marketToken);
+                    } finally {
+                        downloadGate.release();
                     }
-                } else {
-                    downloaded = downloader.download(asset, target, progress -> {
-                        listener.onProgress(activeProgressRow, progress);
-                        if (progress.percent() >= 0) {
-                            listener.onStatus("下载中 " + progress.percent() + "% · " + progress.humanSpeed());
-                        } else {
-                            listener.onStatus("下载中 · " + progress.humanBytes());
-                        }
-                    }, marketToken);
                 }
-                directCancels.remove(activeProgressRow);
+                directCancels.remove(activeProgressRow, marketToken);
                 progressRow.status = ModRow.Status.INSTALLING;
                 progressRow.message = "正在安装…";
                 listener.onRowChanged(progressRow);
@@ -496,14 +1324,23 @@ public final class UpdateService implements AutoCloseable {
                 ModRow existing = rows.stream()
                         .filter(row -> row.mod.id.equals(info.id()))
                         .findFirst().orElse(null);
-                activeInstalls.add(info.id());
+                Object installToken = new Object();
+                boolean lockAcquired = false;
                 InstallService.InstallOutcome outcome;
                 try {
+                    lockAcquired = installLock.tryLock(installLockTimeoutMs, TimeUnit.MILLISECONDS);
+                    if (!lockAcquired) {
+                        throw UpdateError.of("INS-LOCK-TIMEOUT", "等待安装锁超时，请稍后重试", "等待当前安装完成后重试。");
+                    }
+                    activeInstalls.put(info.id(), installToken);
                     outcome = existing == null
                             ? installer.installNew(info, downloaded, release, true)
                             : installer.install(existing.mod, downloaded, release, true);
                 } finally {
-                    activeInstalls.remove(info.id());
+                    activeInstalls.remove(info.id(), installToken);
+                    if (lockAcquired) {
+                        installLock.unlock();
+                    }
                 }
                 if (outcome.ok()) {
                     String htmlUrl = item.htmlUrl();
@@ -523,7 +1360,7 @@ public final class UpdateService implements AutoCloseable {
                     }
                 }
                 listener.onRowChanged(progressRow);
-                return new MarketInstallResult(info.id(), info.name(), info.version(), outcome);
+                created.complete(new MarketInstallResult(info.id(), info.name(), info.version(), outcome));
             } catch (UpdateError error) {
                 if (progressRow != null) {
                     progressRow.status = "DL-CANCELLED".equals(error.code())
@@ -531,17 +1368,31 @@ public final class UpdateService implements AutoCloseable {
                     progressRow.error = error;
                     listener.onRowChanged(progressRow);
                 }
-                throw new java.util.concurrent.CompletionException(error);
+                created.completeExceptionally(error);
             } catch (Throwable failure) {
+                if (failure instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
                 if (progressRow != null) {
                     progressRow.status = ModRow.Status.ERROR;
                     listener.onRowChanged(progressRow);
                 }
-                throw new java.util.concurrent.CompletionException(
+                created.completeExceptionally(
                         UpdateError.of("MARKET-INSTALL", "市场安装失败: " + failure.getMessage(),
                                 "查看日志并重试。", failure));
+            } finally {
+                if (activeProgressRowRef != null && marketToken != null) {
+                    directCancels.remove(activeProgressRowRef, marketToken);
+                }
+                activeMarketInstalls.remove(marketKey, created);
             }
-        }, pool);
+            });
+        } catch (Throwable rejected) {
+            activeMarketInstalls.remove(marketKey, created);
+            created.completeExceptionally(UpdateError.of("MARKET-REJECTED",
+                    "市场安装任务提交失败: " + rejected.getMessage(), "请稍后重试。", rejected));
+        }
+        return created;
     }
 
     /** Installs a package already present in the downloads directory. */
@@ -566,72 +1417,159 @@ public final class UpdateService implements AutoCloseable {
         }, pool);
     }
 
-    private void installInternal(ModRow row, Listener listener) {
+    private void installInternal(ModRow row, Listener listener, UpdateTaskStateMachine sm) {
         if (closed) {
+            if (sm != null) {
+                sm.transition(UpdateTaskStateMachine.Stage.CANCELLED, "UPDATE_CANCELLED", "service-closed");
+            }
             return;
         }
         if (row.downloaded == null || !Files.isRegularFile(row.downloaded)) {
-            row.status = ModRow.Status.ERROR;
-            row.error = UpdateError.of("INS-NO-FILE", "还没有下载好的安装包", "先点击“下载更新”。");
-            row.message = row.error.userMessage();
+            UpdateError missing = UpdateError.of("INS-NO-FILE", "还没有下载好的安装包", "先点击“下载更新”。");
+            if (sm != null) {
+                sm.transition(UpdateTaskStateMachine.Stage.FAILED, "INSTALL_FAILED", missing.userMessage(), missing, null);
+            }
+            row.mutate(r -> {
+                r.status = ModRow.Status.ERROR;
+                r.error = missing;
+                r.message = missing.userMessage();
+            });
             notifyRow(listener, row);
             return;
         }
-        activeInstalls.add(row.mod.id);
+        boolean lockAcquired = false;
+        Object installToken = new Object();
         try {
-        row.status = ModRow.Status.INSTALLING;
-        InstallService.InstallOutcome outcome;
-        if (paths.isSelf(row.mod.id)) {
-            row.message = "正在准备自更新安装包…";
-            notifyRow(listener, row);
-            int[] lastPercent = {-1};
-            outcome = installer.deferForSelf(row.mod, row.downloaded, row.release, (done, total) -> {
-                int percent = total <= 0 ? 0 : Math.min(100, done * 100 / total);
-                if (percent != lastPercent[0]) {
-                    lastPercent[0] = percent;
-                    row.message = "正在准备自更新安装包 " + percent + "%…";
-                    notifyRow(listener, row);
+            lockAcquired = installLock.tryLock(installLockTimeoutMs, TimeUnit.MILLISECONDS);
+            if (!lockAcquired) {
+                UpdateError timeoutErr = UpdateError.of(
+                        "INS-LOCK-TIMEOUT",
+                        "等待安装锁超时（" + installLockTimeoutMs + "ms），请稍后重试",
+                        "另一个安装任务耗时过长，已安全中止本次等待，您可以稍后重试。"
+                );
+                if (sm != null) {
+                    sm.transition(UpdateTaskStateMachine.Stage.TIMED_OUT, "UPDATE_TIMEOUT", timeoutErr.userMessage(), timeoutErr, null);
                 }
-            });
-        } else {
-            row.message = "正在安装…";
-            notifyRow(listener, row);
-            outcome = installer.install(row.mod, row.downloaded, row.release, true);
-        }
-        switch (outcome.status()) {
-            case DIRECT -> {
-                row.status = ModRow.Status.INSTALLED;
-                row.message = outcome.message();
-                row.installedVersion = row.release == null ? "" : row.release.displayVersion();
-                Path installedPackage = row.downloaded;
-                row.downloaded = null;
-                if (installedPackage != null) {
-                    try {
-                        Files.deleteIfExists(installedPackage);
-                        Log.info("安装成功，已清理下载包: " + installedPackage);
-                    } catch (IOException failure) {
-                        Log.warn("安装成功但无法清理下载包: " + installedPackage + " " + failure.getMessage());
+                row.mutate(r -> {
+                    r.status = ModRow.Status.ERROR;
+                    r.error = timeoutErr;
+                    r.message = timeoutErr.userMessage();
+                });
+                notifyRow(listener, row);
+                return;
+            }
+            if (closed) {
+                if (sm != null) {
+                    sm.transition(UpdateTaskStateMachine.Stage.CANCELLED, "UPDATE_CANCELLED", "service-closed");
+                }
+                return;
+            }
+            if (sm != null) {
+                sm.recordEvent("INSTALL_LOCK_ACQUIRED", "serial-install-lock", null);
+                sm.transition(UpdateTaskStateMachine.Stage.INSTALLING, "INSTALL_STARTED", row.downloaded.getFileName().toString());
+            }
+            activeInstalls.put(row.mod.id, installToken);
+            row.mutate(r -> r.status = ModRow.Status.INSTALLING);
+            InstallService.InstallOutcome outcome;
+            if (paths.isSelf(row.mod.id)) {
+                row.mutate(r -> r.message = "正在准备自更新安装包…");
+                notifyRow(listener, row);
+                int[] lastPercent = {-1};
+                outcome = installer.deferForSelf(row.mod, row.downloaded, row.release, (done, total) -> {
+                    int percent = total <= 0 ? 0 : Math.min(100, done * 100 / total);
+                    if (percent != lastPercent[0]) {
+                        lastPercent[0] = percent;
+                        row.mutate(r -> r.message = "正在准备自更新安装包 " + percent + "%…");
+                        notifyRow(listener, row);
                     }
+                });
+            } else {
+                row.mutate(r -> r.message = "正在安装…");
+                notifyRow(listener, row);
+                outcome = installer.install(row.mod, row.downloaded, row.release, true);
+            }
+            switch (outcome.status()) {
+                case DIRECT -> {
+                    Path installedPackage = row.downloaded;
+                    String newVer = row.release == null ? "" : row.release.displayVersion();
+                    row.mutate(r -> {
+                        r.status = ModRow.Status.INSTALLED;
+                        r.message = outcome.message();
+                        r.installedVersion = newVer;
+                        r.downloaded = null;
+                        r.error = null;
+                    });
+                    if (installedPackage != null) {
+                        try {
+                            Files.deleteIfExists(installedPackage);
+                            Log.info("安装成功，已清理下载包: " + installedPackage);
+                        } catch (IOException failure) {
+                            Log.warn("安装成功但无法清理下载包: " + installedPackage + " " + failure.getMessage());
+                        }
+                    }
+                    if (sm != null) {
+                        sm.transition(UpdateTaskStateMachine.Stage.COMPLETED, "INSTALL_COMPLETED", "direct->" + newVer);
+                    }
+                    Host.toast(row.mod.displayName() + " 已更新到 " + row.installedVersion,
+                            Host.ToastType.SUCCESS);
                 }
-                Host.toast(row.mod.displayName() + " 已更新到 " + row.installedVersion,
-                        Host.ToastType.SUCCESS);
+                case DEFERRED -> {
+                    row.mutate(r -> {
+                        r.status = ModRow.Status.DEFERRED;
+                        r.message = outcome.message();
+                        r.error = null;
+                    });
+                    if (sm != null) {
+                        sm.transition(UpdateTaskStateMachine.Stage.WAITING_FOR_RESTART, "INSTALL_COMPLETED",
+                                "deferred jobId=" + outcome.jobId());
+                    }
+                    Host.toast(row.mod.displayName() + " 已加入安装队列，关闭 Salt Player 后安装",
+                            Host.ToastType.SUCCESS);
+                }
+                case FAILED -> {
+                    row.mutate(r -> {
+                        r.status = ModRow.Status.ERROR;
+                        r.error = outcome.error();
+                        r.message = outcome.message();
+                    });
+                    if (sm != null) {
+                        sm.transition(UpdateTaskStateMachine.Stage.FAILED, "INSTALL_FAILED",
+                                outcome.message(), outcome.error(), null);
+                    }
+                    Host.toast("安装失败：" + outcome.message(), Host.ToastType.ERROR);
+                }
             }
-            case DEFERRED -> {
-                row.status = ModRow.Status.DEFERRED;
-                row.message = outcome.message();
-                Host.toast(row.mod.displayName() + " 已加入安装队列，关闭 Salt Player 后安装",
-                        Host.ToastType.SUCCESS);
+            notifyRow(listener, row);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            if (sm != null) {
+                sm.transition(UpdateTaskStateMachine.Stage.CANCELLED, "UPDATE_CANCELLED", "install-interrupted");
             }
-            case FAILED -> {
-                row.status = ModRow.Status.ERROR;
-                row.error = outcome.error();
-                row.message = outcome.message();
-                Host.toast("安装失败：" + outcome.message(), Host.ToastType.ERROR);
+            row.mutate(r -> {
+                r.status = ModRow.Status.CANCELLED;
+                r.message = "安装已取消";
+                r.error = null;
+            });
+            notifyRow(listener, row);
+        } catch (Throwable unexpected) {
+            UpdateError err = UpdateError.of("INS-UNEXPECTED",
+                    "安装过程中发生未预期异常: " + unexpected.getMessage(),
+                    "请查看日志并重试安装。", unexpected);
+            if (sm != null) {
+                sm.transition(UpdateTaskStateMachine.Stage.FAILED, "INSTALL_FAILED", err.userMessage(), err, unexpected);
             }
-        }
-        notifyRow(listener, row);
+            row.mutate(r -> {
+                r.status = ModRow.Status.ERROR;
+                r.error = err;
+                r.message = err.userMessage();
+            });
+            notifyRow(listener, row);
+            Host.toast("安装异常：" + err.userMessage(), Host.ToastType.ERROR);
         } finally {
-            activeInstalls.remove(row.mod.id);
+            activeInstalls.remove(row.mod.id, installToken);
+            if (lockAcquired) {
+                installLock.unlock();
+            }
         }
     }
 
@@ -642,6 +1580,7 @@ public final class UpdateService implements AutoCloseable {
         }
         if (token != null) {
             token.cancel();
+            downloadGate.signalAll();
         }
     }
 
@@ -654,8 +1593,10 @@ public final class UpdateService implements AutoCloseable {
             return;
         }
         ignoreStore.ignoreVersion(row.mod.id, row.release.displayVersion());
-        row.ignored = true;
-        row.message = "已忽略 " + row.release.displayVersion() + " 的更新提示";
+        row.mutate(r -> {
+            r.ignored = true;
+            r.message = "已忽略 " + r.release.displayVersion() + " 的更新提示";
+        });
     }
 
     public void ignorePermanently(ModRow row) {
@@ -663,8 +1604,10 @@ public final class UpdateService implements AutoCloseable {
             return;
         }
         ignoreStore.ignorePermanently(row.mod.id);
-        row.ignored = true;
-        row.message = "已永久忽略该插件的更新提示";
+        row.mutate(r -> {
+            r.ignored = true;
+            r.message = "已永久忽略该插件的更新提示";
+        });
     }
 
     public void restoreIgnore(ModRow row) {
@@ -672,8 +1615,10 @@ public final class UpdateService implements AutoCloseable {
             return;
         }
         ignoreStore.clear(row.mod.id);
-        row.ignored = false;
-        row.message = "已恢复该插件的更新提示";
+        row.mutate(r -> {
+            r.ignored = false;
+            r.message = "已恢复该插件的更新提示";
+        });
     }
 
     public void autoCheckIfDue() {
@@ -776,6 +1721,9 @@ public final class UpdateService implements AutoCloseable {
     }
 
     private static void notifyRow(Listener listener, ModRow row) {
+        if (row != null) {
+            row.publishSnapshot();
+        }
         try {
             listener.onRowChanged(row);
         } catch (RuntimeException failure) {
@@ -784,6 +1732,9 @@ public final class UpdateService implements AutoCloseable {
     }
 
     private static void notifyProgress(Listener listener, ModRow row, Downloader.Progress progress) {
+        if (row != null) {
+            row.publishSnapshot();
+        }
         try {
             listener.onProgress(row, progress);
         } catch (RuntimeException failure) {
@@ -799,19 +1750,36 @@ public final class UpdateService implements AutoCloseable {
         }
     }
 
+    public boolean isDownloadPoolShutdown() {
+        return downloadPool.isShutdown();
+    }
+
     @Override
     public void close() {
         closed = true;
+        downloadGate.shutdown();
+        cancelActiveCheck("service-closed");
         for (Downloader.CancelToken token : cancels.values()) {
             token.cancel();
         }
         cancels.clear();
+        for (Downloader.CancelToken token : directCancels.values()) {
+            token.cancel();
+        }
+        directCancels.clear();
+        activeDownloads.clear();
+        activeUpdates.clear();
+        activeMarketInstalls.clear();
+        activeInstalls.clear();
+        activeTaskMachines.clear();
         synchronized (this) {
             if (dailyTask != null) {
                 dailyTask.cancel(false);
                 dailyTask = null;
             }
         }
+        checkPool.shutdownNow();
+        downloadPool.shutdownNow();
         pool.shutdownNow();
     }
 

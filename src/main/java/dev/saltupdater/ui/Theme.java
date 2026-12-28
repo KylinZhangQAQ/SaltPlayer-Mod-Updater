@@ -213,59 +213,6 @@ public final class Theme {
         buildFonts();
     }
 
-    /** Scales existing component fonts in place, preserving their relative sizes. */
-    public static void scaleComponentFonts(java.awt.Component component, double ratio) {
-        applyFontTree(component, null, ratio);
-    }
-
-    /** Applies a new family and/or size ratio to an already built component tree. */
-    public static void applyFontTree(java.awt.Component component, String family, double ratio) {
-        if (component == null) {
-            return;
-        }
-        java.awt.Font current = component.getFont();
-        if (current != null) {
-            String nextFamily = family == null || family.isBlank() ? current.getFamily() : family;
-            component.setFont(new Font(nextFamily, current.getStyle(),
-                    (int) Math.max(1, Math.round(current.getSize2D() * ratio))));
-        }
-        if (component instanceof RichTextPane richText) {
-            richText.refreshDocument();
-        }
-        if (component instanceof ReleaseNotesView releaseNotes) {
-            releaseNotes.refreshTheme();
-        }
-        if (component instanceof MarkdownView markdownView) {
-            markdownView.rebuildForTheme();
-        }
-        component.invalidate();
-        if (component instanceof java.awt.Container container) {
-            for (java.awt.Component child : container.getComponents()) {
-                applyFontTree(child, family, ratio);
-            }
-        }
-        if (component instanceof java.awt.Window window) {
-            window.validate();
-            window.repaint();
-        }
-    }
-
-    /** Applies one font family to every Swing default used by this plugin. */
-    public void applyGlobalDefaults() {
-        String family = body.getFamily();
-        javax.swing.UIManager.put("defaultFont", loadBaseFont("").deriveFont(Font.PLAIN, 14f));
-        for (String key : new String[]{
-                "Label.font", "Button.font", "ToggleButton.font", "RadioButton.font",
-                "CheckBox.font", "ComboBox.font", "TextField.font", "TextArea.font",
-                "TextPane.font", "EditorPane.font", "List.font", "Table.font",
-                "TableHeader.font", "TitledBorder.font", "OptionPane.messageFont",
-                "OptionPane.buttonFont", "ToolTip.font", "Menu.font", "MenuItem.font",
-                "PopupMenu.font", "CheckBoxMenuItem.font", "RadioButtonMenuItem.font"}) {
-            javax.swing.UIManager.put(key, loadBaseFont("").deriveFont(Font.PLAIN, 14f));
-        }
-        javax.swing.UIManager.put("Label.font", body);
-    }
-
     /** Recursively forces the chosen family on an already built component tree. */
     public void enforceFont(java.awt.Component component) {
         if (component == null) {
@@ -311,14 +258,15 @@ public final class Theme {
 
     private static Font loadBaseFont(String preferred) {
         FontCatalog.registerUserFonts();
-        if (preferred != null && !preferred.isBlank()) {
-            if (bundledBase != null && preferred.equals(bundledBase.getFamily())) {
+        String normalized = SettingsSnapshot.normalizeFontFamily(preferred);
+        if (!normalized.isEmpty()) {
+            if (bundledBase != null && normalized.equals(bundledBase.getFamily())) {
                 return bundledBase;
             }
             java.util.Set<String> families = new java.util.HashSet<>(java.util.Arrays.asList(
                     GraphicsEnvironment.getLocalGraphicsEnvironment().getAvailableFontFamilyNames()));
-            if (families.contains(preferred) || preferred.equals("思源黑体 VF")) {
-                return new Font(preferred, Font.PLAIN, 14);
+            if (families.contains(normalized)) {
+                return new Font(normalized, Font.PLAIN, 14);
             }
         }
         java.util.Set<String> available = new java.util.HashSet<>(java.util.Arrays.asList(
@@ -329,17 +277,6 @@ public final class Theme {
         }
         if (bundledBase != null) {
             return bundledBase;
-        }
-        try (java.io.InputStream input = Theme.class.getResourceAsStream(
-                "/dev/saltupdater/fonts/SourceHanSansSC.ttf")) {
-            if (input != null) {
-                Font font = Font.createFont(Font.TRUETYPE_FONT, input);
-                GraphicsEnvironment.getLocalGraphicsEnvironment().registerFont(font);
-                bundledBase = font.deriveFont(Font.PLAIN, 14f);
-                return bundledBase;
-            }
-        } catch (Throwable ignored) {
-            // Fall through to a system font.
         }
         bundledBase = new Font(chooseFamily(), Font.PLAIN, 14);
         return bundledBase;
@@ -352,14 +289,6 @@ public final class Theme {
         String forced = System.getProperty("spw.updater.font", "").trim();
         if (!forced.isEmpty() && fonts.contains(forced)) {
             return forced;
-        }
-        java.awt.Font labelFont = javax.swing.UIManager.getFont("Label.font");
-        java.awt.Font defaultFont = javax.swing.UIManager.getFont("defaultFont");
-        java.awt.Font swingFont = new javax.swing.JLabel().getFont();
-        for (java.awt.Font hostFont : new java.awt.Font[]{labelFont, defaultFont, swingFont}) {
-            if (hostFont != null && fonts.contains(hostFont.getFamily())) {
-                return hostFont.getFamily();
-            }
         }
         for (String candidate : new String[]{"Microsoft YaHei UI", "Microsoft YaHei", "MiSans", "HarmonyOS Sans SC", "Source Han Sans SC", "PingFang SC", "Segoe UI", "Dialog"}) {
             if (fonts.contains(candidate)) {
@@ -378,6 +307,11 @@ public final class Theme {
             }
         }
         return Font.MONOSPACED;
+    }
+
+    /** Public system dark-mode detector aligned with 1.8.1 Windows registry AppsUseLightTheme query. */
+    public static boolean detectSystemDark() {
+        return detectDark();
     }
 
     private static boolean detectDark() {

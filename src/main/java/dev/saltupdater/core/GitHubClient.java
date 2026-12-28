@@ -22,19 +22,261 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLException;
 
 /** GitHub REST client implemented on java.base only. */
 public final class GitHubClient {
     private static final String USER_AGENT = "SaltPlayer-ModUpdater/1.0";
-    private static final int CONNECT_TIMEOUT_MS = 15_000;
-    private static final int READ_TIMEOUT_MS = 30_000;
+    private static final int CONNECT_TIMEOUT_MS = 10_000;
+    private static final int READ_TIMEOUT_MS = 15_000;
+    private static final long TOTAL_REQUEST_TIMEOUT_MS = 20_000L;
     private static final int MAX_BODY = 4 * 1024 * 1024;
+
+    /**
+     * Cooperative + forceful cancellation token for in-flight GitHub API calls.
+     * Calling {@link #cancel(String)} immediately disconnects all registered
+     * {@link HttpURLConnection} instances so threads blocked on half-open sockets
+     * after Windows sleep/resume unblock promptly.
+     */
+    public static final class RequestCancelToken {
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        private final Set<HttpURLConnection> activeConnections = ConcurrentHashMap.newKeySet();
+        private volatile String cancelReason = "";
+
+        public boolean isCancelled() {
+            return cancelled.get();
+        }
+
+        public String cancelReason() {
+            return cancelReason;
+        }
+
+        public void cancel(String reason) {
+            this.cancelReason = reason == null ? "" : reason;
+            if (cancelled.compareAndSet(false, true)) {
+                for (HttpURLConnection conn : activeConnections) {
+                    try {
+                        conn.disconnect();
+                    } catch (Throwable ignored) {
+                        // Best-effort disconnect to unblock socket I/O.
+                    }
+                }
+                activeConnections.clear();
+            }
+        }
+
+        void register(HttpURLConnection conn) {
+            if (conn == null) return;
+            activeConnections.add(conn);
+            if (cancelled.get()) {
+                activeConnections.remove(conn);
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        void unregister(HttpURLConnection conn) {
+            if (conn != null) {
+                activeConnections.remove(conn);
+            }
+        }
+    }
 
     private final Settings settings;
 
+    /**
+     * Structured result of live GitHub Token verification via {@code GET /user}.
+     * Never contains the raw token string.
+     */
+    public record TokenVerificationResult(
+            boolean valid,
+            String username,
+            String tokenType,
+            int rateLimit,
+            int rateRemaining,
+            String errorKind,
+            String message,
+            String hint
+    ) {
+    }
+
     public GitHubClient(Settings settings) {
         this.settings = settings;
+    }
+
+    /** Strips any accidental occurrence of {@code secret} from error/log strings. */
+    public static String sanitizeSecret(String text, String secret) {
+        if (text == null) return "";
+        String out = text;
+        if (secret != null && !secret.isBlank()) {
+            out = out.replace(secret.trim(), "***");
+        }
+        out = out.replaceAll("github_pat_[A-Za-z0-9_]+", "***");
+        out = out.replaceAll("gh[pousr]_[A-Za-z0-9_]+", "***");
+        return out;
+    }
+
+    /** Detects human-readable GitHub PAT type from its official prefix. */
+    public static String detectTokenType(String token) {
+        String t = token == null ? "" : token.trim();
+        if (t.startsWith("github_pat_")) return "Fine-grained Token";
+        if (t.startsWith("ghp_") || t.startsWith("gho_")) return "Classic Token";
+        return "GitHub Token";
+    }
+
+    /**
+     * Classifies HTTP / I/O failures from {@code GET /user} into clear, user-friendly
+     * Chinese error messages without ever leaking the candidate token.
+     */
+    public static TokenVerificationResult classifyVerificationError(
+            int status,
+            String body,
+            String rateRemainingHeader,
+            String tokenType,
+            Throwable ioError,
+            String candidateToken) {
+        if (ioError != null) {
+            String safeDetail = sanitizeSecret(ioError.getMessage(), candidateToken);
+            String hint = (settingsHint(ioError));
+            return new TokenVerificationResult(
+                    false, "", tokenType, 0, 0,
+                    "NETWORK_ERROR",
+                    "网络连接失败" + (safeDetail.isBlank() ? "" : "：" + safeDetail),
+                    hint
+            );
+        }
+        String lowerBody = body == null ? "" : body.toLowerCase(Locale.ROOT);
+        if (status == 401) {
+            return new TokenVerificationResult(
+                    false, "", tokenType, 0, 0,
+                    "INVALID_OR_EXPIRED",
+                    "Token 无效或已经过期",
+                    "请检查是否完整复制了 Token，或回到 GitHub 重新生成新的 Token。"
+            );
+        }
+        if ((status == 403 || status == 429) && "0".equals(rateRemainingHeader)) {
+            return new TokenVerificationResult(
+                    false, "", tokenType, 0, 0,
+                    "RATE_LIMITED",
+                    "GitHub API 请求受到限制（配额已用完）",
+                    "请稍后等待限额重置后再重试验证。"
+            );
+        }
+        if (status == 403 && (lowerBody.contains("organization")
+                || lowerBody.contains("saml")
+                || lowerBody.contains("sso")
+                || lowerBody.contains("approval"))) {
+            return new TokenVerificationResult(
+                    false, "", tokenType, 0, 0,
+                    "ORG_APPROVAL_REQUIRED",
+                    "Token 尚未获得组织批准或需要完成 SSO 授权",
+                    "请在 GitHub 对应组织页面批准该 Fine-grained Token 或完成 SAML SSO 授权。"
+            );
+        }
+        if (status == 403) {
+            return new TokenVerificationResult(
+                    false, "", tokenType, 0, 0,
+                    "INSUFFICIENT_PERMISSION",
+                    "Token 权限不足，无法完成认证校验",
+                    "请确认 Token 未被禁用，访问私有仓库时需勾选 Contents: Read-only。"
+            );
+        }
+        return new TokenVerificationResult(
+                false, "", tokenType, 0, 0,
+                "HTTP_" + status,
+                "GitHub 返回异常状态（HTTP " + status + "）",
+                "请稍后重试，或检查网络代理设置。"
+        );
+    }
+
+    private static String settingsHint(Throwable ioError) {
+        if (ioError instanceof UnknownHostException) {
+            return "无法解析 api.github.com，请检查网络或代理设置。";
+        }
+        if (ioError instanceof SocketTimeoutException) {
+            return "连接 GitHub 超时，请检查网络或代理是否可用。";
+        }
+        if (ioError instanceof SSLException) {
+            return "HTTPS 安全连接失败，请检查系统时间或代理证书配置。";
+        }
+        return "请检查网络连接，或确认设置中的代理地址是否正确。";
+    }
+
+    /**
+     * Verifies {@code candidateToken} directly against {@code GET https://api.github.com/user}
+     * without mutating {@link #settings} and without ever logging the token.
+     */
+    public TokenVerificationResult verifyToken(String candidateToken) {
+        String trimmed = candidateToken == null ? "" : candidateToken.trim();
+        if (trimmed.isEmpty()) {
+            return new TokenVerificationResult(
+                    false, "", "", 0, 0,
+                    "EMPTY",
+                    "请先粘贴 GitHub Token",
+                    "按照上方步骤生成并复制 Token 后，粘贴到输入框再点击保存并验证。"
+            );
+        }
+        String tokenType = detectTokenType(trimmed);
+        long deadlineNanos = System.nanoTime() + TOTAL_REQUEST_TIMEOUT_MS * 1_000_000L;
+        HttpURLConnection connection = null;
+        try {
+            connection = open("https://api.github.com/user", deadlineNanos);
+            connection.setRequestMethod("GET");
+            connection.setRequestProperty("Accept", "application/vnd.github+json");
+            connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28");
+            connection.setRequestProperty("User-Agent", USER_AGENT);
+            connection.setRequestProperty("Accept-Encoding", "identity");
+            connection.setRequestProperty("Authorization", "Bearer " + trimmed);
+
+            int status = connection.getResponseCode();
+            String body = readBody(connection, status, null, deadlineNanos);
+            String limitHeader = connection.getHeaderField("X-RateLimit-Limit");
+            String remHeader = connection.getHeaderField("X-RateLimit-Remaining");
+            int rateLimit = parseIntSafe(limitHeader, 0);
+            int rateRemaining = parseIntSafe(remHeader, 0);
+
+            if (status >= 200 && status < 300) {
+                String login = "";
+                try {
+                    Map<String, Object> root = Json.parseObject(body);
+                    login = Json.string(root.get("login"), "");
+                } catch (RuntimeException ignored) {
+                }
+                return new TokenVerificationResult(
+                        true,
+                        login,
+                        tokenType,
+                        rateLimit,
+                        rateRemaining,
+                        "",
+                        "GitHub 认证成功",
+                        rateLimit > 0
+                                ? "当前 API 限额：" + rateRemaining + " / " + rateLimit + " 次/小时"
+                                : "Token 已验证并保存"
+                );
+            }
+            return classifyVerificationError(status, body, remHeader, tokenType, null, trimmed);
+        } catch (IOException | UpdateError failure) {
+            return classifyVerificationError(0, "", null, tokenType, failure, trimmed);
+        } finally {
+            if (connection != null) {
+                connection.disconnect();
+            }
+        }
+    }
+
+    private static int parseIntSafe(String raw, int fallback) {
+        if (raw == null || raw.isBlank()) return fallback;
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
     }
 
     public List<GitHubRepoItem> searchTopic(String query, int page) throws UpdateError {
@@ -81,9 +323,13 @@ public final class GitHubClient {
     }
 
     public List<ReleaseInfo> releases(RepoStore.GitHubRepo repo, int limit) throws UpdateError {
+        return releases(repo, limit, null);
+    }
+
+    public List<ReleaseInfo> releases(RepoStore.GitHubRepo repo, int limit, RequestCancelToken cancelToken) throws UpdateError {
         int pageSize = Math.max(1, Math.min(100, limit));
         String url = repo.apiUrl() + "/releases?per_page=" + pageSize;
-        String body = get(url, true);
+        String body = get(url, true, cancelToken);
         Object parsed;
         try {
             parsed = Json.parse(body);
@@ -136,7 +382,11 @@ public final class GitHubClient {
     }
 
     public ReleaseInfo latestRelease(ModInfo mod, RepoStore.GitHubRepo repo) throws UpdateError {
-        return newestByPublished(releases(repo, 100));
+        return latestRelease(mod, repo, null);
+    }
+
+    public ReleaseInfo latestRelease(ModInfo mod, RepoStore.GitHubRepo repo, RequestCancelToken cancelToken) throws UpdateError {
+        return newestByPublished(releases(repo, 100, cancelToken));
     }
 
     public AssetInfo selectAsset(ReleaseInfo release, ModInfo mod) throws UpdateError {
@@ -288,11 +538,20 @@ public final class GitHubClient {
     }
 
     private String get(String url, boolean api) throws UpdateError {
+        return get(url, api, null);
+    }
+
+    private String get(String url, boolean api, RequestCancelToken cancelToken) throws UpdateError {
         String current = url;
+        long deadlineNanos = System.nanoTime() + TOTAL_REQUEST_TIMEOUT_MS * 1_000_000L;
         for (int redirect = 0; redirect < 6; redirect++) {
+            checkCancelledOrExpired(cancelToken, deadlineNanos);
             HttpURLConnection connection = null;
             try {
-                connection = open(current);
+                connection = open(current, deadlineNanos);
+                if (cancelToken != null) {
+                    cancelToken.register(connection);
+                }
                 connection.setRequestMethod("GET");
                 connection.setRequestProperty("Accept", "application/vnd.github+json");
                 connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28");
@@ -302,6 +561,7 @@ public final class GitHubClient {
                     connection.setRequestProperty("Authorization", "Bearer " + settings.githubToken.trim());
                 }
                 int status = connection.getResponseCode();
+                checkCancelledOrExpired(cancelToken, deadlineNanos);
                 if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
                     String location = connection.getHeaderField("Location");
                     if (location == null || location.isBlank()) {
@@ -310,7 +570,7 @@ public final class GitHubClient {
                     current = URI.create(current).resolve(location).toString();
                     continue;
                 }
-                String body = readBody(connection, status);
+                String body = readBody(connection, status, cancelToken, deadlineNanos);
                 if (status >= 200 && status < 300) {
                     return body;
                 }
@@ -318,8 +578,17 @@ public final class GitHubClient {
             } catch (UpdateError error) {
                 throw error;
             } catch (IOException failure) {
+                if (cancelToken != null && cancelToken.isCancelled()) {
+                    throw UpdateError.of("CHECK-CANCELLED", "检查已取消", "可以随时重新点击检查更新。", failure);
+                }
+                if (System.nanoTime() > deadlineNanos) {
+                    throw UpdateError.of("NET-TIMEOUT", "请求 GitHub 超过总时限", "检查网络连接或代理后重试。", failure);
+                }
                 throw mapIoError(failure);
             } finally {
+                if (cancelToken != null && connection != null) {
+                    cancelToken.unregister(connection);
+                }
                 if (connection != null) {
                     connection.disconnect();
                 }
@@ -328,15 +597,25 @@ public final class GitHubClient {
         throw UpdateError.of("GH-REDIRECT", "GitHub 跳转次数过多", "检查网络代理设置，或打开发布页手动下载。");
     }
 
-    private HttpURLConnection open(String url) throws IOException, UpdateError {
+    private static void checkCancelledOrExpired(RequestCancelToken cancelToken, long deadlineNanos) throws UpdateError {
+        if ((cancelToken != null && cancelToken.isCancelled()) || Thread.currentThread().isInterrupted()) {
+            throw UpdateError.of("CHECK-CANCELLED", "检查已取消", "可以随时重新点击检查更新。");
+        }
+        if (System.nanoTime() > deadlineNanos) {
+            throw UpdateError.of("NET-TIMEOUT", "请求 GitHub 超过总时限", "检查网络连接或代理后重试。");
+        }
+    }
+
+    private HttpURLConnection open(String url, long deadlineNanos) throws IOException, UpdateError {
         URL target = URI.create(url).toURL();
         Proxy proxy = proxy();
         URLConnection connection = proxy == null ? target.openConnection() : target.openConnection(proxy);
         if (!(connection instanceof HttpURLConnection http)) {
             throw new IOException("Unsupported URL: " + url);
         }
-        http.setConnectTimeout(CONNECT_TIMEOUT_MS);
-        http.setReadTimeout(READ_TIMEOUT_MS);
+        long remainingMs = Math.max(1_000L, (deadlineNanos - System.nanoTime()) / 1_000_000L);
+        http.setConnectTimeout((int) Math.min(CONNECT_TIMEOUT_MS, remainingMs));
+        http.setReadTimeout((int) Math.min(READ_TIMEOUT_MS, remainingMs));
         http.setInstanceFollowRedirects(false);
         http.setUseCaches(false);
         return http;
@@ -346,7 +625,8 @@ public final class GitHubClient {
         return ProxySupport.resolve(settings.proxy);
     }
 
-    private String readBody(HttpURLConnection connection, int status) throws IOException {
+    private String readBody(HttpURLConnection connection, int status,
+                            RequestCancelToken cancelToken, long deadlineNanos) throws IOException, UpdateError {
         InputStream input = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
         if (input == null) {
             return "";
@@ -356,6 +636,7 @@ public final class GitHubClient {
             byte[] buffer = new byte[8192];
             int count;
             while ((count = stream.read(buffer)) >= 0) {
+                checkCancelledOrExpired(cancelToken, deadlineNanos);
                 if (output.size() + count > MAX_BODY) {
                     throw new IOException("response larger than " + MAX_BODY + " bytes");
                 }

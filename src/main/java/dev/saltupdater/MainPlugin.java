@@ -13,11 +13,10 @@ import dev.saltupdater.core.Log;
 import dev.saltupdater.core.RepoStore;
 import dev.saltupdater.core.Settings;
 import dev.saltupdater.core.UpdateService;
-import dev.saltupdater.ui.UpdateCenterWindow;
+import dev.saltupdater.ui.ProductionWindowCoordinator;
 
 import javax.swing.SwingUtilities;
 import java.awt.event.KeyEvent;
-import java.awt.image.BufferedImage;
 import java.util.function.Consumer;
 
 /** Plugin entry point. */
@@ -28,7 +27,7 @@ public final class MainPlugin extends SpwPlugin {
     private volatile Settings settings;
     private volatile RepoStore repos;
     private volatile UpdateService service;
-    private volatile UpdateCenterWindow window;
+    private volatile ProductionWindowCoordinator coordinator;
     private volatile Consumer<ConfigHelper> configListener;
     private volatile AutoCloseable hotkeyHandle;
     private volatile AutoCloseable titlebarEntry;
@@ -74,8 +73,8 @@ public final class MainPlugin extends SpwPlugin {
                 titlebarEntry = NativeTitlebar.install(paths.dataDir);
             }
             if (settings.openOnStart) {
-                Log.info("openOnStart=true，准备打开更新中心窗口");
-                javax.swing.Timer timer = new javax.swing.Timer(1200, event -> openWindow(false));
+                Log.info("openOnStart=true，准备打开更新中心窗口（不触发启动自动贺卡弹窗）");
+                javax.swing.Timer timer = new javax.swing.Timer(1200, event -> openWindow(false, false));
                 timer.setRepeats(false);
                 openOnStartTimer = timer;
                 timer.start();
@@ -136,10 +135,25 @@ public final class MainPlugin extends SpwPlugin {
         if (startTimer != null) {
             startTimer.stop();
         }
-        UpdateCenterWindow current = window;
-        window = null;
-        if (current != null) {
-            SwingUtilities.invokeLater(current::dispose);
+        ProductionWindowCoordinator currentCoordinator = coordinator;
+        coordinator = null;
+        if (currentCoordinator != null) {
+            try {
+                currentCoordinator.close();
+            } catch (Throwable ignored) {
+                // Ignore on shutdown.
+            }
+        }
+        try {
+            Class<?> reg = Class.forName("dev.saltupdater.ui.compose.ComposeWindowRegistry");
+            reg.getMethod("closeAll").invoke(null);
+        } catch (Throwable ignored) {
+            // Compose runtime optional on stop.
+        }
+        try {
+            dev.saltupdater.core.WindowBoundsStore.get().flushNow();
+        } catch (Throwable ignored) {
+            // Ignore on shutdown.
         }
         AutoCloseable hotkey = hotkeyHandle;
         hotkeyHandle = null;
@@ -186,7 +200,22 @@ public final class MainPlugin extends SpwPlugin {
         Host.toast("模组更新中心已更新；重新打开窗口即可使用新版本", Host.ToastType.SUCCESS);
     }
 
+    public synchronized ProductionWindowCoordinator coordinator() {
+        UpdateService svc = service;
+        if (svc == null) {
+            return null;
+        }
+        if (coordinator == null) {
+            coordinator = new ProductionWindowCoordinator(svc);
+        }
+        return coordinator;
+    }
+
     public void openWindow(boolean checkNow) {
+        openWindow(checkNow, true);
+    }
+
+    public void openWindow(boolean checkNow, boolean userInitiated) {
         if (service == null) {
             Host.toast("插件尚未启动完成，请稍后重试", Host.ToastType.WARNING);
             return;
@@ -197,12 +226,10 @@ public final class MainPlugin extends SpwPlugin {
         }
         Runnable task = () -> {
             try {
-                UpdateCenterWindow current = window;
-                if (current == null || !current.isDisplayable()) {
-                    current = new UpdateCenterWindow(service);
-                    window = current;
+                ProductionWindowCoordinator coord = coordinator();
+                if (coord != null) {
+                    coord.openMainWindow(checkNow, userInitiated);
                 }
-                current.open(checkNow);
             } catch (Throwable failure) {
                 Log.error("打开模组更新中心失败", failure);
                 Host.toast("无法打开更新中心: " + failure.getMessage(), Host.ToastType.ERROR);
@@ -226,15 +253,82 @@ public final class MainPlugin extends SpwPlugin {
         }
         Runnable task = () -> {
             try {
-                UpdateCenterWindow current = window;
-                if (current == null || !current.isDisplayable()) {
-                    current = new UpdateCenterWindow(service);
-                    window = current;
+                ProductionWindowCoordinator coord = coordinator();
+                if (coord != null) {
+                    coord.openMarket();
                 }
-                current.openMarket();
             } catch (Throwable failure) {
                 Log.error("打开插件市场失败", failure);
                 Host.toast("无法打开插件市场: " + failure.getMessage(), Host.ToastType.ERROR);
+            }
+        };
+        if (SwingUtilities.isEventDispatchThread()) {
+            task.run();
+        } else {
+            SwingUtilities.invokeLater(task);
+        }
+    }
+
+    public void openStandaloneMarket() {
+        if (service == null) {
+            Host.toast("插件尚未启动完成，请稍后重试", Host.ToastType.WARNING);
+            return;
+        }
+        Runnable task = () -> {
+            try {
+                ProductionWindowCoordinator coord = coordinator();
+                if (coord != null) {
+                    coord.openStandaloneMarket();
+                }
+            } catch (Throwable failure) {
+                Log.error("打开独立插件市场窗口失败", failure);
+                Host.toast("无法打开插件市场: " + failure.getMessage(), Host.ToastType.ERROR);
+            }
+        };
+        if (SwingUtilities.isEventDispatchThread()) {
+            task.run();
+        } else {
+            SwingUtilities.invokeLater(task);
+        }
+    }
+
+    public void openStandaloneInstalledList() {
+        if (service == null) {
+            Host.toast("插件尚未启动完成，请稍后重试", Host.ToastType.WARNING);
+            return;
+        }
+        Runnable task = () -> {
+            try {
+                ProductionWindowCoordinator coord = coordinator();
+                if (coord != null) {
+                    coord.openStandaloneInstalledList();
+                }
+            } catch (Throwable failure) {
+                Log.error("打开独立已安装插件窗口失败", failure);
+                Host.toast("无法打开已安装插件窗口: " + failure.getMessage(), Host.ToastType.ERROR);
+            }
+        };
+        if (SwingUtilities.isEventDispatchThread()) {
+            task.run();
+        } else {
+            SwingUtilities.invokeLater(task);
+        }
+    }
+
+    public void openDownloadManager() {
+        if (service == null) {
+            Host.toast("插件尚未启动完成，请稍后重试", Host.ToastType.WARNING);
+            return;
+        }
+        Runnable task = () -> {
+            try {
+                ProductionWindowCoordinator coord = coordinator();
+                if (coord != null) {
+                    coord.openDownloadManager();
+                }
+            } catch (Throwable failure) {
+                Log.error("打开下载管理窗口失败", failure);
+                Host.toast("无法打开下载管理: " + failure.getMessage(), Host.ToastType.ERROR);
             }
         };
         if (SwingUtilities.isEventDispatchThread()) {
@@ -251,12 +345,10 @@ public final class MainPlugin extends SpwPlugin {
         }
         Runnable task = () -> {
             try {
-                UpdateCenterWindow current = window;
-                if (current == null || !current.isDisplayable()) {
-                    current = new UpdateCenterWindow(service);
-                    window = current;
+                ProductionWindowCoordinator coord = coordinator();
+                if (coord != null) {
+                    coord.openSettings();
                 }
-                current.openSettings();
             } catch (Throwable failure) {
                 Log.error("打开更新中心设置失败", failure);
                 Host.toast("无法打开设置: " + failure.getMessage(), Host.ToastType.ERROR);
@@ -276,12 +368,10 @@ public final class MainPlugin extends SpwPlugin {
         }
         Runnable task = () -> {
             try {
-                UpdateCenterWindow current = window;
-                if (current == null || !current.isDisplayable()) {
-                    current = new UpdateCenterWindow(service);
-                    window = current;
+                ProductionWindowCoordinator coord = coordinator();
+                if (coord != null) {
+                    coord.openTokenGuide();
                 }
-                current.openTokenGuide();
             } catch (Throwable failure) {
                 Log.error("打开 Token 教程失败", failure);
                 Host.toast("无法打开 Token 教程: " + failure.getMessage(), Host.ToastType.ERROR);

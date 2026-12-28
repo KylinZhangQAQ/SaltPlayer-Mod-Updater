@@ -305,11 +305,15 @@ public final class InstallService {
 
     /** Starts a detached helper that waits for this process and relaunches Salt Player. */
     public boolean restartAfterExit() throws IOException {
+        Log.info("[UPDATE] event=RESTART_REQUESTED pid=" + ProcessHandle.current().pid()
+                + " thread=" + Thread.currentThread().getName() + " ts=" + System.currentTimeMillis());
         if (!RestartGuard.allow(paths.restartHistoryFile)) {
+            Log.warn("[UPDATE] event=RESTART_FAILED reason=restart-guard-throttled ts=" + System.currentTimeMillis());
             return false;
         }
         String powerShell = findPowerShell();
         if (powerShell == null) {
+            Log.warn("[UPDATE] event=RESTART_FAILED reason=powershell-not-found ts=" + System.currentTimeMillis());
             throw new IOException("找不到 powershell.exe 或 pwsh.exe");
         }
         String family = paths.packageFamilyName();
@@ -332,9 +336,15 @@ public final class InstallService {
         builder.redirectErrorStream(true);
         builder.redirectOutput(ProcessBuilder.Redirect.appendTo(
                 paths.physicalUpdatesDir.resolve("restart-launch.log").toFile()));
-        Process process = builder.start();
-        Log.info("重启助手已启动: pid=" + process.pid() + " script=" + physicalScript);
-        return true;
+        try {
+            Process process = builder.start();
+            Log.info("[UPDATE] event=RESTART_ACCEPTED helperPid=" + process.pid()
+                    + " script=" + physicalScript + " ts=" + System.currentTimeMillis());
+            return true;
+        } catch (IOException ex) {
+            Log.error("[UPDATE] event=RESTART_FAILED reason=process-start-failed msg=" + ex.getMessage(), ex);
+            throw ex;
+        }
     }
 
     private static String psQuote(String value) {
@@ -362,16 +372,23 @@ public final class InstallService {
 
     private static String findPowerShell() {
         for (String candidate : new String[]{"powershell.exe", "pwsh.exe"}) {
+            Process process = null;
             try {
-                Process process = new ProcessBuilder(candidate, "-NoProfile", "-Command", "exit 0")
+                process = new ProcessBuilder(candidate, "-NoProfile", "-Command", "exit 0")
                         .redirectErrorStream(true)
                         .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                         .start();
-                if (process.waitFor() == 0) {
+                if (process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) && process.exitValue() == 0) {
                     return candidate;
                 }
+                if (process.isAlive()) {
+                    Log.warn("探测 " + candidate + " 超时（5s），强制终止探测进程");
+                    process.destroyForcibly();
+                }
             } catch (Exception ignored) {
-                // Try the next one.
+                if (process != null && process.isAlive()) {
+                    process.destroyForcibly();
+                }
             }
         }
         return null;
