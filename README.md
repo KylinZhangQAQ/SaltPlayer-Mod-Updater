@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/tag/v2.1.0"><strong>下载正式版 v2.1.0</strong></a>
   &nbsp;·&nbsp;
-  <a href="docs/release-2.1.0-draft.md">2.1.0 发布说明</a>
+  <a href="docs/release-2.1.0.md">2.1.0 发布说明</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">更新日志</a>
   &nbsp;·&nbsp;
