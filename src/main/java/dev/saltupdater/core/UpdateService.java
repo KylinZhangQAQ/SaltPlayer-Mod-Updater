@@ -474,18 +474,31 @@ public final class UpdateService implements AutoCloseable {
         }
         if (terminalState == CheckState.TIMEOUT || terminalState == CheckState.CANCELLED) {
             task.cancelToken.cancel(reason);
+            boolean sleepResumeCancel = terminalState == CheckState.CANCELLED
+                    && reason != null && reason.startsWith("system-sleep-resume");
             // Reset any rows still stuck in CHECKING so UI never shows eternal CHECKING state
             for (ModRow row : task.targets) {
                 if (row != null && row.status == ModRow.Status.CHECKING) {
-                    UpdateError err = terminalState == CheckState.TIMEOUT
-                            ? UpdateError.of("NET-TIMEOUT", "检查更新超时（网络或系统休眠中断）", "请检查网络连接或代理后重新点击检查更新。")
-                            : UpdateError.of("CHECK-CANCELLED", "检查已取消", "可以随时重新点击检查更新。");
-                    row.mutate(r -> {
-                        r.status = ModRow.Status.ERROR;
-                        r.error = err;
-                        r.message = err.userMessage();
-                        r.checkedAt = System.currentTimeMillis();
-                    });
+                    if (sleepResumeCancel) {
+                        row.mutate(r -> {
+                            r.lastActivity = ModRow.ActivitySource.CHECK;
+                            r.status = ModRow.Status.UNKNOWN;
+                            r.error = null;
+                            r.message = "休眠恢复后已重置检查状态，请重新检查";
+                            r.checkedAt = System.currentTimeMillis();
+                        });
+                    } else {
+                        UpdateError err = terminalState == CheckState.TIMEOUT
+                                ? UpdateError.of("NET-TIMEOUT", "检查更新超时（网络或系统休眠中断）", "请检查网络连接或代理后重新点击检查更新。")
+                                : UpdateError.of("CHECK-CANCELLED", "检查已取消", "可以随时重新点击检查更新。");
+                        row.mutate(r -> {
+                            r.lastActivity = ModRow.ActivitySource.CHECK;
+                            r.status = ModRow.Status.ERROR;
+                            r.error = err;
+                            r.message = err.userMessage();
+                            r.checkedAt = System.currentTimeMillis();
+                        });
+                    }
                     notifyRow(listener, row);
                 }
             }
@@ -942,6 +955,7 @@ public final class UpdateService implements AutoCloseable {
             return;
         }
         long reqStartNanos = System.nanoTime();
+        row.lastActivity = ModRow.ActivitySource.CHECK;
         row.status = ModRow.Status.CHECKING;
         row.message = "正在读取 GitHub Release…";
         row.error = null;
@@ -996,6 +1010,7 @@ public final class UpdateService implements AutoCloseable {
                     + reqElapsedMs + " result=" + row.status);
         } catch (UpdateError error) {
             long reqElapsedMs = (System.nanoTime() - reqStartNanos) / 1_000_000L;
+            row.lastActivity = ModRow.ActivitySource.CHECK;
             row.status = ModRow.Status.ERROR;
             row.error = error;
             row.message = error.userMessage();
@@ -1004,6 +1019,7 @@ public final class UpdateService implements AutoCloseable {
                     + error.code() + " elapsedMs=" + reqElapsedMs + " msg=" + error.userMessage());
         } catch (Throwable failure) {
             long reqElapsedMs = (System.nanoTime() - reqStartNanos) / 1_000_000L;
+            row.lastActivity = ModRow.ActivitySource.CHECK;
             row.status = ModRow.Status.ERROR;
             row.error = UpdateError.of("CHECK-UNEXPECTED", "检查更新时发生异常: " + failure.getMessage(),
                     "查看日志并重试。", failure);
@@ -1113,6 +1129,7 @@ public final class UpdateService implements AutoCloseable {
                 sm.transition(UpdateTaskStateMachine.Stage.DOWNLOADING, "DOWNLOAD_STARTED", asset.name());
             }
             row.mutate(r -> {
+                r.lastActivity = ModRow.ActivitySource.DOWNLOAD;
                 r.status = ModRow.Status.DOWNLOADING;
                 r.message = "正在下载 " + asset.name();
                 r.percent = 0;
@@ -1149,10 +1166,12 @@ public final class UpdateService implements AutoCloseable {
                         downloaded.getFileName() + " (" + downloadedSize + "B)");
             }
             row.mutate(r -> {
+                r.lastActivity = ModRow.ActivitySource.DOWNLOAD;
                 r.downloaded = downloaded;
                 r.percent = 100;
                 r.done = downloadedSize;
                 r.total = downloadedSize;
+                r.bytesPerSecond = 0;
                 r.status = ModRow.Status.DOWNLOADED;
                 r.message = "下载完成（" + human(downloadedSize) + "），等待确认安装";
             });
@@ -1163,7 +1182,9 @@ public final class UpdateService implements AutoCloseable {
                     sm.transition(UpdateTaskStateMachine.Stage.CANCELLED, "UPDATE_CANCELLED", error.userMessage());
                 }
                 row.mutate(r -> {
+                    r.lastActivity = ModRow.ActivitySource.DOWNLOAD;
                     r.status = ModRow.Status.CANCELLED;
+                    r.bytesPerSecond = 0;
                     r.message = "下载已取消";
                     r.error = null;
                 });
@@ -1175,7 +1196,9 @@ public final class UpdateService implements AutoCloseable {
                             error.code() + ": " + error.userMessage(), error, null);
                 }
                 row.mutate(r -> {
+                    r.lastActivity = ModRow.ActivitySource.DOWNLOAD;
                     r.status = ModRow.Status.ERROR;
+                    r.bytesPerSecond = 0;
                     r.error = error;
                     r.message = error.userMessage();
                 });
@@ -1256,6 +1279,7 @@ public final class UpdateService implements AutoCloseable {
                 ModInfo probe = new ModInfo("market." + item.name(), item.name(), "0.0.0",
                         item.owner(), "", item.htmlUrl(), item.name() + "-market", null, null, true, false);
                 progressRow = new ModRow(probe);
+                progressRow.lastActivity = ModRow.ActivitySource.DOWNLOAD;
                 progressRow.status = ModRow.Status.DOWNLOADING;
                 progressRow.message = "准备下载…";
                 listener.onProgress(progressRow, new Downloader.Progress(0, 0, 0, 0));
@@ -1267,6 +1291,7 @@ public final class UpdateService implements AutoCloseable {
                         release.displayVersion(), item.owner(), "", item.htmlUrl(),
                         item.name() + "-market", null, null, true, false);
                 progressRow = new ModRow(progressInfo);
+                progressRow.lastActivity = ModRow.ActivitySource.DOWNLOAD;
                 progressRow.status = ModRow.Status.DOWNLOADING;
                 progressRow.message = "准备下载…";
                 listener.onProgress(progressRow, new Downloader.Progress(0, 0, 0, 0));
@@ -1280,6 +1305,7 @@ public final class UpdateService implements AutoCloseable {
                 activeProgressRowRef = activeProgressRow;
                 marketToken = new Downloader.CancelToken();
                 directCancels.put(activeProgressRow, marketToken);
+                cancels.put(activeProgressRow.mod.id, marketToken);
                 Path downloaded = target;
                 boolean needNetworkDownload = true;
                 if (Files.isRegularFile(target)) {
@@ -1304,6 +1330,13 @@ public final class UpdateService implements AutoCloseable {
                     }
                     try {
                         downloaded = downloader.download(asset, target, progress -> {
+                            activeProgressRow.mutate(r -> {
+                                r.percent = progress.percent();
+                                r.done = progress.done();
+                                r.total = progress.total();
+                                r.bytesPerSecond = progress.bytesPerSecond();
+                                r.message = "正在下载 " + progress.humanBytes() + " / " + progress.humanTotal();
+                            });
                             listener.onProgress(activeProgressRow, progress);
                             if (progress.percent() >= 0) {
                                 listener.onStatus("下载中 " + progress.percent() + "% · " + progress.humanSpeed());
@@ -1316,8 +1349,12 @@ public final class UpdateService implements AutoCloseable {
                     }
                 }
                 directCancels.remove(activeProgressRow, marketToken);
-                progressRow.status = ModRow.Status.INSTALLING;
-                progressRow.message = "正在安装…";
+                cancels.remove(activeProgressRow.mod.id, marketToken);
+                progressRow.mutate(r -> {
+                    r.status = ModRow.Status.INSTALLING;
+                    r.bytesPerSecond = 0;
+                    r.message = "正在安装…";
+                });
                 listener.onRowChanged(progressRow);
                 PackageValidator.PackageInfo info = validator.inspectNew(downloaded, release);
                 listener.onStatus("正在安装 " + info.name() + " " + info.version() + "…");
@@ -1349,8 +1386,26 @@ public final class UpdateService implements AutoCloseable {
                     }
                     repos.put(info.id(), htmlUrl);
                 }
-                progressRow.status = ModRow.Status.INSTALLED;
-                progressRow.message = "已安装";
+                if (outcome.status() == InstallService.Status.DEFERRED) {
+                    progressRow.mutate(r -> {
+                        r.status = ModRow.Status.DEFERRED;
+                        r.bytesPerSecond = 0;
+                        r.message = outcome.message();
+                    });
+                } else if (outcome.status() == InstallService.Status.FAILED) {
+                    progressRow.mutate(r -> {
+                        r.status = ModRow.Status.ERROR;
+                        r.bytesPerSecond = 0;
+                        r.error = outcome.error();
+                        r.message = outcome.message();
+                    });
+                } else {
+                    progressRow.mutate(r -> {
+                        r.status = ModRow.Status.INSTALLED;
+                        r.bytesPerSecond = 0;
+                        r.message = "已安装";
+                    });
+                }
                 if (outcome.status() == InstallService.Status.DIRECT) {
                     try {
                         Files.deleteIfExists(downloaded);
@@ -1363,8 +1418,10 @@ public final class UpdateService implements AutoCloseable {
                 created.complete(new MarketInstallResult(info.id(), info.name(), info.version(), outcome));
             } catch (UpdateError error) {
                 if (progressRow != null) {
+                    progressRow.lastActivity = ModRow.ActivitySource.DOWNLOAD;
                     progressRow.status = "DL-CANCELLED".equals(error.code())
                             ? ModRow.Status.CANCELLED : ModRow.Status.ERROR;
+                    progressRow.bytesPerSecond = 0;
                     progressRow.error = error;
                     listener.onRowChanged(progressRow);
                 }
@@ -1374,7 +1431,9 @@ public final class UpdateService implements AutoCloseable {
                     Thread.currentThread().interrupt();
                 }
                 if (progressRow != null) {
+                    progressRow.lastActivity = ModRow.ActivitySource.DOWNLOAD;
                     progressRow.status = ModRow.Status.ERROR;
+                    progressRow.bytesPerSecond = 0;
                     listener.onRowChanged(progressRow);
                 }
                 created.completeExceptionally(
@@ -1383,6 +1442,7 @@ public final class UpdateService implements AutoCloseable {
             } finally {
                 if (activeProgressRowRef != null && marketToken != null) {
                     directCancels.remove(activeProgressRowRef, marketToken);
+                    cancels.remove(activeProgressRowRef.mod.id, marketToken);
                 }
                 activeMarketInstalls.remove(marketKey, created);
             }
@@ -1391,6 +1451,236 @@ public final class UpdateService implements AutoCloseable {
             activeMarketInstalls.remove(marketKey, created);
             created.completeExceptionally(UpdateError.of("MARKET-REJECTED",
                     "市场安装任务提交失败: " + rejected.getMessage(), "请稍后重试。", rejected));
+        }
+        return created;
+    }
+
+    /**
+     * Fetches the historical Release list for a GitHub repository using the
+     * existing {@link GitHubClient#releases(RepoStore.GitHubRepo, int)} API.
+     */
+    public CompletableFuture<List<ReleaseInfo>> fetchReleases(RepoStore.GitHubRepo repo) {
+        if (closed) {
+            return CompletableFuture.failedFuture(UpdateError.of("SERVICE-CLOSED", "更新服务已关闭", ""));
+        }
+        if (repo == null) {
+            return CompletableFuture.failedFuture(UpdateError.of("NO-REPO", "未配置 GitHub 仓库地址", "请先为该插件设置 GitHub 仓库。"));
+        }
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return github.releases(repo, 100);
+            } catch (UpdateError error) {
+                throw new java.util.concurrent.CompletionException(error);
+            }
+        }, pool);
+    }
+
+    /**
+     * Downloads and installs a specific historical (or user-selected) Release for an
+     * already-installed plugin without mutating {@code row.release} (so a historical
+     * version is never mislabeled as the latest release).
+     */
+    public CompletableFuture<MarketInstallResult> installReleaseForMod(ModRow row,
+                                                                       ReleaseInfo selectedRelease,
+                                                                       Listener listener) {
+        if (closed || row == null || row.mod == null) {
+            return CompletableFuture.failedFuture(UpdateError.of("RELEASE-INSTALL-CLOSED", "更新服务已关闭或插件信息无效", ""));
+        }
+        if (selectedRelease == null) {
+            return CompletableFuture.failedFuture(UpdateError.of("RELEASE-MISSING", "未选择要安装的目标版本", "请重新展开版本列表选择有效版本。"));
+        }
+        String pluginId = row.mod.id;
+        CompletableFuture<Void> updateGuard = new CompletableFuture<>();
+        if (activeUpdates.putIfAbsent(pluginId, updateGuard) != null) {
+            return CompletableFuture.failedFuture(UpdateError.of("UPDATE-IN-FLIGHT",
+                    row.mod.displayName() + " 正在下载或安装中", "请等待当前任务完成后再切换版本。"));
+        }
+        CompletableFuture<MarketInstallResult> created = new CompletableFuture<>();
+        try {
+            downloadPool.execute(() -> {
+                ModRow progressRow = null;
+                Downloader.CancelToken token = null;
+                try {
+                    ModInfo progressInfo = new ModInfo(
+                            row.mod.id,
+                            row.mod.name,
+                            selectedRelease.displayVersion(),
+                            row.mod.provider,
+                            row.mod.description,
+                            row.mod.openSourceUrl,
+                            row.mod.dirName,
+                            row.mod.installDir,
+                            row.mod.packageFile,
+                            row.mod.enabled,
+                            row.mod.packageOnly
+                    );
+                    progressRow = new ModRow(progressInfo);
+                    progressRow.lastActivity = ModRow.ActivitySource.DOWNLOAD;
+                    progressRow.status = ModRow.Status.DOWNLOADING;
+                    progressRow.message = "准备下载 " + selectedRelease.displayVersion() + "…";
+                    listener.onProgress(progressRow, new Downloader.Progress(0, 0, 0, 0));
+
+                    AssetInfo asset = github.selectAsset(selectedRelease, row.mod);
+                    String extension = asset.name().toLowerCase(java.util.Locale.ROOT).endsWith(".zip")
+                            ? ".zip" : ".spmod";
+                    Path target = paths.downloadsDir.resolve(
+                            ("release-" + row.mod.id + "-" + selectedRelease.displayVersion() + extension)
+                                    .replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_"));
+                    listener.onStatus("正在下载 " + row.mod.displayName() + " " + selectedRelease.displayVersion() + "…");
+
+                    final ModRow activeProgressRow = progressRow;
+                    token = new Downloader.CancelToken();
+                    directCancels.put(activeProgressRow, token);
+                    cancels.put(pluginId, token);
+
+                    Path downloaded = target;
+                    boolean needNetworkDownload = true;
+                    if (Files.isRegularFile(target)) {
+                        try {
+                            validator.validate(target, row.mod, selectedRelease);
+                            listener.onStatus("复用已下载安装包 " + target.getFileName());
+                            Log.info("历史版本安装复用已下载安装包: " + target);
+                            needNetworkDownload = false;
+                        } catch (UpdateError invalid) {
+                            Log.warn("历史版本已有下载包无效，重新下载: " + invalid.copyText());
+                        }
+                    }
+                    if (needNetworkDownload) {
+                        if (downloadGate.inUse() >= downloadGate.limit()) {
+                            activeProgressRow.message = "排队等待下载…";
+                            listener.onRowChanged(activeProgressRow);
+                            listener.onStatus("排队等待下载 " + row.mod.displayName() + "…");
+                        }
+                        boolean slot = downloadGate.acquire(token);
+                        if (!slot) {
+                            throw UpdateError.of("DL-CANCELLED", "下载已取消", "");
+                        }
+                        try {
+                            downloaded = downloader.download(asset, target, progress -> {
+                                activeProgressRow.mutate(r -> {
+                                    r.percent = progress.percent();
+                                    r.done = progress.done();
+                                    r.total = progress.total();
+                                    r.bytesPerSecond = progress.bytesPerSecond();
+                                    r.message = "正在下载 " + progress.humanBytes() + " / " + progress.humanTotal();
+                                });
+                                listener.onProgress(activeProgressRow, progress);
+                                if (progress.percent() >= 0) {
+                                    listener.onStatus("下载中 " + progress.percent() + "% · " + progress.humanSpeed());
+                                } else {
+                                    listener.onStatus("下载中 · " + progress.humanBytes());
+                                }
+                            }, token);
+                        } finally {
+                            downloadGate.release();
+                        }
+                    }
+
+                    directCancels.remove(activeProgressRow, token);
+                    cancels.remove(pluginId, token);
+
+                    progressRow.mutate(r -> {
+                        r.lastActivity = ModRow.ActivitySource.INSTALL;
+                        r.status = ModRow.Status.INSTALLING;
+                        r.bytesPerSecond = 0;
+                        r.message = "正在安装 " + selectedRelease.displayVersion() + "…";
+                    });
+                    listener.onRowChanged(progressRow);
+
+                    PackageValidator.PackageInfo info = validator.validate(downloaded, row.mod, selectedRelease);
+                    listener.onStatus("正在安装 " + info.name() + " " + info.version() + "…");
+
+                    Object installToken = new Object();
+                    boolean lockAcquired = false;
+                    InstallService.InstallOutcome outcome;
+                    try {
+                        lockAcquired = installLock.tryLock(installLockTimeoutMs, TimeUnit.MILLISECONDS);
+                        if (!lockAcquired) {
+                            throw UpdateError.of("INS-LOCK-TIMEOUT", "等待安装锁超时，请稍后重试", "等待当前安装完成后重试。");
+                        }
+                        activeInstalls.put(pluginId, installToken);
+                        outcome = paths.isSelf(row.mod.id)
+                                ? installer.deferForSelf(row.mod, downloaded, selectedRelease, null)
+                                : installer.install(row.mod, downloaded, selectedRelease, true);
+                    } finally {
+                        activeInstalls.remove(pluginId, installToken);
+                        if (lockAcquired) {
+                            installLock.unlock();
+                        }
+                    }
+
+                    if (outcome.status() == InstallService.Status.DEFERRED) {
+                        progressRow.mutate(r -> {
+                            r.status = ModRow.Status.DEFERRED;
+                            r.bytesPerSecond = 0;
+                            r.message = outcome.message();
+                        });
+                    } else if (outcome.status() == InstallService.Status.FAILED) {
+                        progressRow.mutate(r -> {
+                            r.status = ModRow.Status.ERROR;
+                            r.bytesPerSecond = 0;
+                            r.error = outcome.error();
+                            r.message = outcome.message();
+                        });
+                    } else {
+                        progressRow.mutate(r -> {
+                            r.status = ModRow.Status.INSTALLED;
+                            r.bytesPerSecond = 0;
+                            r.message = "已安装 " + info.version();
+                        });
+                    }
+                    if (outcome.status() == InstallService.Status.DIRECT) {
+                        try {
+                            Files.deleteIfExists(downloaded);
+                            Log.info("历史版本安装成功，已清理下载包: " + downloaded);
+                        } catch (IOException failure) {
+                            Log.warn("历史版本安装成功但无法清理下载包: " + downloaded);
+                        }
+                    }
+                    listener.onRowChanged(progressRow);
+                    created.complete(new MarketInstallResult(info.id(), info.name(), info.version(), outcome));
+                } catch (UpdateError error) {
+                    if (progressRow != null) {
+                        progressRow.lastActivity = ModRow.ActivitySource.DOWNLOAD;
+                        progressRow.status = "DL-CANCELLED".equals(error.code())
+                                ? ModRow.Status.CANCELLED : ModRow.Status.ERROR;
+                        progressRow.bytesPerSecond = 0;
+                        progressRow.error = error;
+                        progressRow.message = error.userMessage();
+                        listener.onRowChanged(progressRow);
+                    }
+                    created.completeExceptionally(error);
+                } catch (Throwable failure) {
+                    if (failure instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
+                    UpdateError wrapped = UpdateError.of("RELEASE-INSTALL",
+                            "历史版本安装失败: " + failure.getMessage(), "查看日志并重试。", failure);
+                    if (progressRow != null) {
+                        progressRow.lastActivity = ModRow.ActivitySource.DOWNLOAD;
+                        progressRow.status = ModRow.Status.ERROR;
+                        progressRow.bytesPerSecond = 0;
+                        progressRow.error = wrapped;
+                        progressRow.message = wrapped.userMessage();
+                        listener.onRowChanged(progressRow);
+                    }
+                    created.completeExceptionally(wrapped);
+                } finally {
+                    if (progressRow != null && token != null) {
+                        directCancels.remove(progressRow, token);
+                    }
+                    if (token != null) {
+                        cancels.remove(pluginId, token);
+                    }
+                    activeUpdates.remove(pluginId, updateGuard);
+                    updateGuard.complete(null);
+                }
+            });
+        } catch (Throwable rejected) {
+            activeUpdates.remove(pluginId, updateGuard);
+            updateGuard.complete(null);
+            created.completeExceptionally(UpdateError.of("RELEASE-REJECTED",
+                    "历史版本安装任务提交失败: " + rejected.getMessage(), "请稍后重试。", rejected));
         }
         return created;
     }
@@ -1469,7 +1759,10 @@ public final class UpdateService implements AutoCloseable {
                 sm.transition(UpdateTaskStateMachine.Stage.INSTALLING, "INSTALL_STARTED", row.downloaded.getFileName().toString());
             }
             activeInstalls.put(row.mod.id, installToken);
-            row.mutate(r -> r.status = ModRow.Status.INSTALLING);
+            row.mutate(r -> {
+                r.lastActivity = ModRow.ActivitySource.INSTALL;
+                r.status = ModRow.Status.INSTALLING;
+            });
             InstallService.InstallOutcome outcome;
             if (paths.isSelf(row.mod.id)) {
                 row.mutate(r -> r.message = "正在准备自更新安装包…");

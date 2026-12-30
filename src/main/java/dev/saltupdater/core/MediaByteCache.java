@@ -1,5 +1,10 @@
 package dev.saltupdater.core;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -12,17 +17,19 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
- * UI-agnostic bounded LRU raw-byte media cache with atomic in-flight request
- * deduplication, failed-URL cooldown, and consumer-isolated cancellation.
+ * UI-agnostic bounded LRU raw-byte media cache with optional bounded disk cache,
+ * atomic in-flight request deduplication, failed-URL cooldown, and consumer-isolated cancellation.
  *
  * <p>Can be shared directly between Swing and future Compose/Skiko views without
  * any Swing or AWT dependency.</p>
  */
 public final class MediaByteCache {
-    public static final int DEFAULT_MAX_ENTRIES = 64;
-    public static final long DEFAULT_MAX_TOTAL_BYTES = 32L * 1024L * 1024L;
-    public static final long DEFAULT_FAIL_COOLDOWN_MS = 60_000L;
+    public static final int DEFAULT_MAX_ENTRIES = 256;
+    public static final long DEFAULT_MAX_TOTAL_BYTES = 48L * 1024L * 1024L;
+    public static final long DEFAULT_FAIL_COOLDOWN_MS = 15_000L;
     public static final int DEFAULT_MAX_FAILED_ENTRIES = 512;
+    private static final long DEFAULT_DISK_TTL_MS = 7L * 24L * 60L * 60L * 1000L;
+    private static final long MAX_DISK_ENTRY_BYTES = 8L * 1024L * 1024L;
 
     public record MediaBytes(byte[] bytes, String contentType) {
         public int size() {
@@ -52,10 +59,29 @@ public final class MediaByteCache {
     private final LinkedHashMap<String, Long> failedAt = new LinkedHashMap<>(64, 0.75f, true);
     private final AtomicLong totalCachedBytes = new AtomicLong();
     private final AtomicLong cacheHits = new AtomicLong();
+    private final AtomicLong diskHits = new AtomicLong();
     private final AtomicLong cacheMisses = new AtomicLong();
     private final AtomicLong dedupedRequests = new AtomicLong();
     private final AtomicLong networkFetches = new AtomicLong();
     private final AtomicLong evictions = new AtomicLong();
+    private volatile Path diskCacheDir;
+
+    /** Enables an optional bounded disk cache directory for cross-restart avatar/image persistence. */
+    public MediaByteCache withDiskCache(Path dir) {
+        if (dir != null) {
+            try {
+                Files.createDirectories(dir);
+                this.diskCacheDir = dir;
+            } catch (Exception ex) {
+                Log.warn("无法创建媒体磁盘缓存目录: " + ex.getMessage());
+            }
+        }
+        return this;
+    }
+
+    public long diskHits() {
+        return diskHits.get();
+    }
 
     public MediaByteCache(MediaRepository repository) {
         this(repository, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_TOTAL_BYTES, DEFAULT_FAIL_COOLDOWN_MS);
@@ -121,12 +147,20 @@ public final class MediaByteCache {
                 return MediaRepository.FetchResult.networkError("等待共享请求异常", ex);
             }
         }
-        MediaRepository.FetchResult result;
+        MediaRepository.FetchResult result = null;
         try {
-            networkFetches.incrementAndGet();
-            result = repository.fetch(url);
-            if (result == null) {
-                result = MediaRepository.FetchResult.networkError("空响应对象", null);
+            MediaBytes fromDisk = readFromDisk(url);
+            if (fromDisk != null) {
+                diskHits.incrementAndGet();
+                result = MediaRepository.FetchResult.ok(fromDisk.bytes(), fromDisk.contentType(), 200);
+            } else {
+                networkFetches.incrementAndGet();
+                result = repository.fetch(url);
+                if (result == null) {
+                    result = MediaRepository.FetchResult.networkError("空响应对象", null);
+                } else if (result.isSuccess()) {
+                    writeToDisk(url, result.bytes(), result.contentType());
+                }
             }
         } catch (Throwable ex) {
             result = MediaRepository.FetchResult.networkError("媒体获取异常: " + ex.getMessage(), ex);
@@ -202,10 +236,18 @@ public final class MediaByteCache {
                 ioExecutor.execute(() -> {
                     MediaRepository.FetchResult result;
                     try {
-                        networkFetches.incrementAndGet();
-                        result = repository.fetch(url);
-                        if (result == null) {
-                            result = MediaRepository.FetchResult.networkError("空响应对象", null);
+                        MediaBytes fromDisk = readFromDisk(url);
+                        if (fromDisk != null) {
+                            diskHits.incrementAndGet();
+                            result = MediaRepository.FetchResult.ok(fromDisk.bytes(), fromDisk.contentType(), 200);
+                        } else {
+                            networkFetches.incrementAndGet();
+                            result = repository.fetch(url);
+                            if (result == null) {
+                                result = MediaRepository.FetchResult.networkError("空响应对象", null);
+                            } else if (result.isSuccess()) {
+                                writeToDisk(url, result.bytes(), result.contentType());
+                            }
                         }
                     } catch (Throwable ex) {
                         result = MediaRepository.FetchResult.networkError("媒体获取异常: " + ex.getMessage(), ex);
@@ -217,6 +259,67 @@ public final class MediaByteCache {
             }
         }
         return sub;
+    }
+
+    private MediaBytes readFromDisk(String url) {
+        Path dir = diskCacheDir;
+        if (dir == null || url == null || url.isBlank()) {
+            return null;
+        }
+        try {
+            String key = sha256Hex(url);
+            Path dataFile = dir.resolve(key + ".bin");
+            if (!Files.isRegularFile(dataFile)) {
+                return null;
+            }
+            long modified = Files.getLastModifiedTime(dataFile).toMillis();
+            if (System.currentTimeMillis() - modified > DEFAULT_DISK_TTL_MS) {
+                Files.deleteIfExists(dataFile);
+                Files.deleteIfExists(dir.resolve(key + ".ct"));
+                return null;
+            }
+            long size = Files.size(dataFile);
+            if (size <= 0L || size > MAX_DISK_ENTRY_BYTES) {
+                return null;
+            }
+            byte[] bytes = Files.readAllBytes(dataFile);
+            Path ctFile = dir.resolve(key + ".ct");
+            String ct = Files.isRegularFile(ctFile)
+                    ? Files.readString(ctFile, StandardCharsets.UTF_8).trim()
+                    : "";
+            return new MediaBytes(bytes, ct);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private void writeToDisk(String url, byte[] bytes, String contentType) {
+        Path dir = diskCacheDir;
+        if (dir == null || url == null || bytes == null || bytes.length == 0 || bytes.length > MAX_DISK_ENTRY_BYTES) {
+            return;
+        }
+        try {
+            String key = sha256Hex(url);
+            Path tmp = dir.resolve(key + ".bin.tmp");
+            Path target = dir.resolve(key + ".bin");
+            Files.write(tmp, bytes);
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            if (contentType != null && !contentType.isBlank()) {
+                Files.writeString(dir.resolve(key + ".ct"), contentType.trim(), StandardCharsets.UTF_8);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String sha256Hex(String text) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] digest = md.digest(text.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
     }
 
     private void completeInFlight(String url, CompletableFuture<MediaRepository.FetchResult> future,

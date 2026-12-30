@@ -9,9 +9,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/tag/v2.0.0"><strong>下载正式版 v2.0.0</strong></a>
+  <a href="https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/tag/v2.1.0"><strong>下载正式版 v2.1.0</strong></a>
   &nbsp;·&nbsp;
-  <a href="docs/release-2.0.0.md">2.0.0 发布说明</a>
+  <a href="docs/release-2.1.0-draft.md">2.1.0 发布说明</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">更新日志</a>
   &nbsp;·&nbsp;
@@ -26,17 +26,17 @@
 > 本项目的插件代码、界面、构建脚本和文档均由 AI 生成；仅使用 SPW Workshop API、PF4J、JNA 等第三方依赖，没有人工编写插件业务代码。
 
 > **版本与兼容性基线**  
-> - **当前正式版本**：`2.0.0`（SPW Workshop API `0.1.0-dev25`）  
-> - **已验证宿主**：Salt Player for Windows `1.20.0.0`（支持微软商店版与 Steam 版）  
+> - **当前正式版本**：`2.1.0`（SPW Workshop API `0.1.0-dev25`）  
+> - **已验证宿主**：Salt Player for Windows `1.20.0.0` / `1.21.0.0`（支持微软商店版与 Steam 版）  
 > - **Steam 工坊说明**：本插件仅在市场中读取 Steam 创意工坊公开元数据并跳转到 Steam 客户端订阅，不绕过 Steam 的授权与下载机制。
 
 ---
 
 ## 下载正式版
 
-- **最新版本**：[`v2.0.0 — 节日彩蛋与全新使用体验`](https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/tag/v2.0.0)
-- **直接下载安装包**：[`plugin-dev.saltupdater-2.0.0.spmod`](https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/download/v2.0.0/plugin-dev.saltupdater-2.0.0.spmod)（`29.10 MiB`）
-- **SHA-256**：`F18B643BBF364C53E526C9AB29B00721089A994FF3CE52DA624161DA311293A9`
+- **最新版本**：[`v2.1.0 — 历史版本下载、Release Notes 确认弹窗与 SPW 1.21 适配`](https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/tag/v2.1.0)
+- **直接下载安装包**：[`plugin-dev.saltupdater-2.1.0.spmod`](https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/download/v2.1.0/plugin-dev.saltupdater-2.1.0.spmod)（`29.18 MiB`）
+- **SHA-256**：`831A66939229BECDD51A12599ADCA9E3FA4B571BA1B9F2BF7E9AC0F691F297F6`
 
 ---
 
@@ -104,7 +104,7 @@
 
 ### 首次安装
 
-1. 前往 [v2.0.0 Release 页面](https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/tag/v2.0.0) 下载 `plugin-dev.saltupdater-2.0.0.spmod`。
+1. 前往 [v2.1.0 Release 页面](https://github.com/KylinZhangQAQ/SaltPlayer-Mod-Updater/releases/tag/v2.1.0) 下载 `plugin-dev.saltupdater-2.1.0.spmod`。
 2. 打开 Salt Player for Windows，进入 **设置 → 创意工坊 → 模组管理 → 导入模组**。
 3. 选择已下载的 `.spmod` 文件并确认导入。
 4. 在模组列表中 **启用**「模组更新中心」，并按需勾选权限：
@@ -114,7 +114,7 @@
 
 ### 从旧版本升级
 
-- **推荐方式**：在旧版模组更新中心点击「检查全部」在线更新，或下载 `plugin-dev.saltupdater-2.0.0.spmod` 后通过 Salt Player 的 **导入模组** 覆盖安装并重启播放器。
+- **推荐方式**：在旧版模组更新中心点击「检查全部」在线更新，或下载 `plugin-dev.saltupdater-2.1.0.spmod` 后通过 Salt Player 的 **导入模组** 覆盖安装并重启播放器。
 - **配置兼容**：原有仓库映射、GitHub Token、代理、主题、缩放比例与备份设置均会自动保留；旧版默认字体配置会自动平滑兼容为「默认（跟随系统）」，手动选定的自定义字体不受影响。
 
 ---
@@ -220,7 +220,7 @@
 ### 环境要求
 
 - **JDK 25 或更高**（`build.ps1` 按 `JAVA_HOME` → 内置工具链 → `D:\JDK26` 顺序查找）
-- **Salt Player for Windows `1.20.0.0`**（用于提供 `compileOnly` 的宿主 Compose Desktop 依赖，不打入插件包）
+- **Salt Player for Windows `1.20.0.0` / `1.21.0.0`**（用于提供 `compileOnly` 的宿主 Compose Desktop 依赖，不打入插件包）
 - 仓库 `tools/` 目录下的编译依赖：`spw-api.jar`（`0.1.0-dev25`）、`pf4j-3.12.0.jar`、`kotlin-stdlib-2.4.20.jar`、`jna-5.17.0.jar`
 
 ### 构建命令（Windows PowerShell）
@@ -233,7 +233,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 正式产物输出路径：
 
 ```text
-build/libs/plugin-dev.saltupdater-2.0.0.spmod
+build/libs/plugin-dev.saltupdater-2.1.0.spmod
 ```
 
 使用 `.\build.ps1 -Test` 可生成带时间戳后缀 `-test.yyyyMMddHHmm` 的内部测试包（manifest 版本号保持 `VERSION` 中的正式版本号）。

@@ -131,6 +131,7 @@ private fun MarketScreen(
     var lastHandledSearchRevision by remember { mutableStateOf(state.searchRevision) }
     val latestState by rememberUpdatedState(state)
     val listState = rememberLazyListState()
+    SaltSortScrollResetEffect(state.sortMode, listState)
     val submitSearch: () -> Unit = {
         controller.submitSearch(searchInput)
     }
@@ -328,6 +329,8 @@ private fun MarketScreen(
                                 mediaByteCache = mediaByteCache,
                                 onSelect = { controller.selectItem(item.itemKey) },
                                 onPrimary = { controller.triggerPrimaryAction(item.itemKey) },
+                                onFetchReleases = { controller.fetchReleasesForItem(item.itemKey) },
+                                onInstallRelease = { rel -> controller.triggerInstallRelease(item.itemKey, rel) },
                                 onDetail = { controller.triggerOpenDetail(item.itemKey) },
                                 onReadme = { controller.triggerOpenReadme(item.itemKey) }
                             )
@@ -374,6 +377,8 @@ private fun MarketRowCard(
     mediaByteCache: MediaByteCache?,
     onSelect: () -> Unit,
     onPrimary: () -> Unit,
+    onFetchReleases: () -> java.util.concurrent.CompletableFuture<List<dev.saltupdater.core.ReleaseInfo>>,
+    onInstallRelease: (dev.saltupdater.core.ReleaseInfo) -> Unit,
     onDetail: () -> Unit,
     onReadme: () -> Unit
 ) {
@@ -451,12 +456,28 @@ private fun MarketRowCard(
                 item.installed -> "更新 / 重装"
                 else -> "安装"
             }
-            SaltButton(
-                text = actionLabel,
-                primary = item.source == MarketItemSnapshot.Source.GITHUB && !item.downloading,
-                enabled = !item.downloading,
-                onClick = onPrimary
-            )
+            if (item.source == MarketItemSnapshot.Source.GITHUB) {
+                SaltReleaseSplitButton(
+                    identityKey = "market-win:${item.itemKey}",
+                    text = actionLabel,
+                    installedVersion = item.installedVersion,
+                    onPrimaryClick = onPrimary,
+                    fetchReleases = onFetchReleases,
+                    onSelectRelease = onInstallRelease,
+                    primary = !item.downloading,
+                    primaryEnabled = !item.downloading,
+                    menuEnabled = !item.downloading,
+                    modifier = Modifier.width(126.dp).height(34.dp),
+                    arrowWidth = 28.dp
+                )
+            } else {
+                SaltButton(
+                    text = actionLabel,
+                    primary = false,
+                    enabled = !item.downloading,
+                    onClick = onPrimary
+                )
+            }
         }
     }
 }
@@ -470,7 +491,7 @@ private fun MarketAvatar(url: String, initial: String, mediaByteCache: MediaByte
     }
     DisposableEffect(url, mediaByteCache) {
         val sub = if (bmp == null && url.isNotBlank() && mediaByteCache != null) {
-            ComposeMediaLoader.loadAsync(url, mediaByteCache) { loaded, _ ->
+            ComposeMediaLoader.loadAsync(url, mediaByteCache, ComposeMediaLoader.MediaPriority.AVATAR) { loaded, _ ->
                 if (loaded != null) bmp = loaded
             }
         } else null

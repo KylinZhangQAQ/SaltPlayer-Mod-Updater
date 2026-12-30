@@ -1,7 +1,10 @@
 package dev.saltupdater.ui;
 
 import dev.saltupdater.core.ModRow;
+import dev.saltupdater.core.ReleaseInfo;
 import dev.saltupdater.core.UiDispatcher;
+
+import java.util.List;
 
 import java.util.Objects;
 import java.util.Set;
@@ -51,6 +54,14 @@ public final class PluginDetailController {
             return CompletableFuture.completedFuture(null);
         }
 
+        default CompletableFuture<List<ReleaseInfo>> fetchReleases(ModRow row) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+
+        default CompletableFuture<?> onInstallRelease(ModRow row, ReleaseInfo release) {
+            return CompletableFuture.completedFuture(null);
+        }
+
         default CompletableFuture<?> onEditRepo(ModRow row) {
             return CompletableFuture.completedFuture(null);
         }
@@ -65,6 +76,9 @@ public final class PluginDetailController {
         }
 
         default void onOpenReadme(ModRow row, String repoUrl) {
+        }
+
+        default void onOpenChangelog(ModRow row) {
         }
 
         default void onCancelDownload(String pluginId) {
@@ -248,6 +262,14 @@ public final class PluginDetailController {
         }
     }
 
+    /** Triggers "查看完整更新日志" using the unified Markdown reader. */
+    public void triggerOpenChangelog() {
+        ModRow row = currentRow();
+        if (row != null) {
+            actions.onOpenChangelog(row);
+        }
+    }
+
     /** Triggers idempotent cancellation of the selected plugin's active download. */
     public boolean triggerCancelDownload() {
         PluginDetailSnapshot snap = currentState.plugin;
@@ -261,6 +283,29 @@ public final class PluginDetailController {
         actions.onCancelDownload(snap.pluginId);
         refreshSelected();
         return cancelled;
+    }
+
+    /** Fetches historical GitHub Releases for the currently selected installed plugin. */
+    public CompletableFuture<List<ReleaseInfo>> fetchReleasesForSelected() {
+        ModRow row;
+        synchronized (stateLock) {
+            row = selectedRow;
+        }
+        if (row == null || row.mod == null) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+        CompletableFuture<List<ReleaseInfo>> future = actions.fetchReleases(row);
+        return future != null ? future : CompletableFuture.completedFuture(List.of());
+    }
+
+    /** Triggers download and installation of a specific historical Release for the selected plugin. */
+    public boolean triggerInstallRelease(ReleaseInfo release) {
+        if (release == null) {
+            return false;
+        }
+        return runAsyncAction("installRelease:" + release.displayVersion(),
+                "正在准备安装 " + release.displayVersion() + "…",
+                row -> actions.onInstallRelease(row, release));
     }
 
     /**

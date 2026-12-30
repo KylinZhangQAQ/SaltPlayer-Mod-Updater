@@ -2,12 +2,14 @@ package dev.saltupdater.ui;
 
 import dev.saltupdater.core.Host;
 import dev.saltupdater.core.Log;
+import dev.saltupdater.core.ReleaseInfo;
 import dev.saltupdater.core.UpdateError;
 import dev.saltupdater.core.WindowBoundsStore;
 
 import javax.swing.SwingUtilities;
 import java.awt.Window;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 
 /**
  * UI-agnostic asynchronous user confirmation, info, error, and host-exit contract.
@@ -27,6 +29,32 @@ public interface UserActionPrompter {
             String confirmLabel,
             String cancelLabel
     );
+
+    /**
+     * Confirmation dialog dedicated to plugin version downloads, rendering the selected
+     * GitHub Release's Markdown {@code body} (or loading the latest Release asynchronously
+     * when {@code releaseLoader} is supplied) instead of generic plugin description.
+     */
+    default CompletableFuture<Boolean> confirmWithReleaseNotes(
+            Window owner,
+            String title,
+            String heading,
+            String subtitle,
+            String metaSummary,
+            String releaseNotesMarkdown,
+            String repoHtmlUrl,
+            Supplier<CompletableFuture<ReleaseInfo>> releaseLoader,
+            String confirmLabel,
+            String cancelLabel
+    ) {
+        String notes = (releaseNotesMarkdown == null || releaseNotesMarkdown.isBlank())
+                ? ReleaseHistoryFormatter.EMPTY_RELEASE_NOTES_PLACEHOLDER
+                : releaseNotesMarkdown.trim();
+        String combined = (metaSummary == null || metaSummary.isBlank())
+                ? notes
+                : metaSummary.trim() + "\n\n" + notes;
+        return confirm(owner, title, heading, subtitle, combined, confirmLabel, cancelLabel);
+    }
 
     CompletableFuture<Void> info(
             Window owner,
@@ -97,6 +125,42 @@ public interface UserActionPrompter {
                         fut.complete(res == 0);
                     });
                     return fut;
+                }
+            }
+
+            @Override
+            public CompletableFuture<Boolean> confirmWithReleaseNotes(
+                    Window owner,
+                    String title,
+                    String heading,
+                    String subtitle,
+                    String metaSummary,
+                    String releaseNotesMarkdown,
+                    String repoHtmlUrl,
+                    Supplier<CompletableFuture<ReleaseInfo>> releaseLoader,
+                    String confirmLabel,
+                    String cancelLabel
+            ) {
+                try {
+                    Class<?> cls = Class.forName("dev.saltupdater.ui.compose.ComposeConfirmDialog");
+                    @SuppressWarnings("unchecked")
+                    CompletableFuture<Boolean> f = (CompletableFuture<Boolean>) cls.getMethod(
+                            "confirmWithReleaseNotes",
+                            Window.class, Theme.class, String.class, String.class,
+                            String.class, String.class, String.class, String.class,
+                            Supplier.class, String.class, String.class
+                    ).invoke(null, owner, theme, title, heading, subtitle, metaSummary,
+                            releaseNotesMarkdown, repoHtmlUrl, releaseLoader, confirmLabel, cancelLabel);
+                    return f;
+                } catch (Throwable ex) {
+                    Log.warn("ComposeConfirmDialog.confirmWithReleaseNotes 不可用，回退普通确认窗: " + ex.getMessage());
+                    String notes = (releaseNotesMarkdown == null || releaseNotesMarkdown.isBlank())
+                            ? ReleaseHistoryFormatter.EMPTY_RELEASE_NOTES_PLACEHOLDER
+                            : releaseNotesMarkdown.trim();
+                    String combined = (metaSummary == null || metaSummary.isBlank())
+                            ? notes
+                            : metaSummary.trim() + "\n\n" + notes;
+                    return confirm(owner, title, heading, subtitle, combined, confirmLabel, cancelLabel);
                 }
             }
 

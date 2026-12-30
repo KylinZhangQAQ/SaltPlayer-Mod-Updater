@@ -523,7 +523,7 @@ private fun TableBlockView(
                             SelectionContainer {
                                 InlineRichText(
                                     inlines = cellInlines,
-                                    baseStyle = typo.small.copy(
+                                    baseStyle = typo.contentSecondary.copy(
                                         color = colors.textBody,
                                         textAlign = textAlignFor(c)
                                     ),
@@ -595,7 +595,9 @@ fun InlineRichText(
     modifier: Modifier = Modifier
 ) {
     val colors = LocalSaltColors.current
-    val annotated: AnnotatedString = remember(inlines, colors, baseStyle) {
+    val typo = LocalSaltTypography.current
+    val inlineCodeSize = typo.code.fontSize
+    val annotated: AnnotatedString = remember(inlines, colors, baseStyle, inlineCodeSize) {
         buildAnnotatedString {
             for (inline in inlines) {
                 when (inline) {
@@ -619,6 +621,7 @@ fun InlineRichText(
                         pushStyle(
                             SpanStyle(
                                 fontFamily = FontFamily.Monospace,
+                                fontSize = inlineCodeSize,
                                 background = colors.logInner,
                                 color = colors.accentViolet
                             )

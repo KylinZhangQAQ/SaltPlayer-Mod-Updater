@@ -31,6 +31,14 @@ public final class ModRow {
         }
     }
 
+    /** Explicit origin of the most recent status update on a {@link ModRow}. */
+    public enum ActivitySource {
+        NONE,
+        CHECK,
+        DOWNLOAD,
+        INSTALL
+    }
+
     /**
      * Immutable, cross-thread consistent point-in-time snapshot of all mutable
      * {@link ModRow} fields. Published atomically via {@link AtomicReference}
@@ -116,6 +124,7 @@ public final class ModRow {
     public String installedVersion = "";
     public long checkedAt;
     public boolean ignored;
+    public volatile ActivitySource lastActivity = ActivitySource.NONE;
 
     public ModRow(ModInfo mod) {
         this.mod = mod;

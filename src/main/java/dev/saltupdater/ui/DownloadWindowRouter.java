@@ -23,6 +23,44 @@ public final class DownloadWindowRouter {
         return Mode.COMPOSE;
     }
 
+    public static Window openWithController(JFrame owner,
+                                            Theme theme,
+                                            DownloadManagerController controller,
+                                            Runnable onClosed,
+                                            Consumer<Throwable> onError) {
+        try {
+            Class<?> guardCls = Class.forName("dev.saltupdater.ui.compose.ComposeRuntimeGuard");
+            if (!Boolean.TRUE.equals(guardCls.getMethod("isComposeAvailable").invoke(null))) {
+                RuntimeException ex = new IllegalStateException("Host Compose runtime unavailable");
+                if (onError != null) onError.accept(ex);
+                return null;
+            }
+            Class<?> winCls = Class.forName("dev.saltupdater.ui.compose.ComposeDownloadManagerWindow");
+            Class<?> themeStateCls = Class.forName("dev.saltupdater.ui.compose.ComposeThemeState");
+            Method openMethod = winCls.getMethod(
+                    "openWithController",
+                    Window.class,
+                    Theme.class,
+                    DownloadManagerController.class,
+                    boolean.class,
+                    Runnable.class,
+                    String.class,
+                    themeStateCls
+            );
+            Object handle = openMethod.invoke(null, owner, theme, controller, false, onClosed, null, null);
+            return (Window) handle.getClass().getMethod("getWindow").invoke(handle);
+        } catch (InvocationTargetException ite) {
+            Throwable cause = ite.getCause() != null ? ite.getCause() : ite;
+            if (cause instanceof Error && !(cause instanceof LinkageError)) throw (Error) cause;
+            Log.warn("Compose 下载管理窗口初始化失败: " + cause);
+            if (onError != null) onError.accept(cause);
+        } catch (LinkageError | RuntimeException | ReflectiveOperationException ex) {
+            Log.warn("Compose 下载管理窗口加载失败: " + ex);
+            if (onError != null) onError.accept(ex);
+        }
+        return null;
+    }
+
     public static Window open(JFrame owner,
                               Theme theme,
                               List<ModRow> tasks,

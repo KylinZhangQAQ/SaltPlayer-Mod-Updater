@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,9 +19,11 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,11 +37,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.saltupdater.core.DesktopUtil
 import dev.saltupdater.core.Host
+import dev.saltupdater.core.ReleaseInfo
+import dev.saltupdater.ui.MarkdownDocument
+import dev.saltupdater.ui.ReleaseHistoryFormatter
 import dev.saltupdater.ui.Theme
+import kotlinx.coroutines.launch
 import java.awt.Window
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.function.Supplier
 import javax.swing.SwingUtilities
 
 /**
@@ -111,6 +120,80 @@ object ComposeConfirmDialog {
                 handle.window.isAlwaysOnTop = true
                 handle.focusWindow()
             } catch (t: Throwable) {
+                finish(false)
+            }
+        }
+        if (SwingUtilities.isEventDispatchThread()) show.run() else SwingUtilities.invokeLater(show)
+        return result
+    }
+
+    /**
+     * Confirmation dialog displaying the target GitHub Release's Markdown Release Notes
+     * (either immediately from a pre-loaded [ReleaseInfo.body] or asynchronously via [releaseLoader]).
+     * Never falls back to generic plugin description when release notes are empty.
+     */
+    @JvmStatic
+    fun confirmWithReleaseNotes(
+        owner: Window?,
+        theme: Theme,
+        title: String,
+        heading: String,
+        subtitle: String,
+        metaSummary: String,
+        releaseNotesMarkdown: String?,
+        repoHtmlUrl: String?,
+        releaseLoader: Supplier<CompletableFuture<ReleaseInfo>>?,
+        confirmLabel: String,
+        cancelLabel: String
+    ): CompletableFuture<Boolean> {
+        val result = CompletableFuture<Boolean>()
+        val completed = AtomicBoolean(false)
+        val finish: (Boolean) -> Unit = { accepted ->
+            if (completed.compareAndSet(false, true)) {
+                result.complete(accepted)
+            }
+        }
+        val show = Runnable {
+            try {
+                val key = "confirm-release:${seq.incrementAndGet()}"
+                val handle = ComposeWindowFactory.createOrFocus(
+                    key = key,
+                    title = title.ifBlank { "确认下载" },
+                    owner = owner,
+                    theme = theme,
+                    width = 620,
+                    height = 520,
+                    minWidth = 500,
+                    minHeight = 360,
+                    onDispose = Runnable { finish(false) }
+                ) { h ->
+                    val themeState = remember(theme) { ComposeThemeState.shared(theme) }
+                    SaltComposeTheme(state = themeState) {
+                        ConfirmReleaseNotesDialogContent(
+                            handle = h,
+                            title = title.ifBlank { "确认下载" },
+                            heading = heading,
+                            subtitle = subtitle,
+                            metaSummary = metaSummary,
+                            initialMarkdown = releaseNotesMarkdown ?: "",
+                            repoHtmlUrl = repoHtmlUrl ?: "",
+                            releaseLoader = releaseLoader,
+                            confirmLabel = confirmLabel.ifBlank { "下载并安装" },
+                            cancelLabel = cancelLabel.ifBlank { "取消" },
+                            onConfirm = {
+                                finish(true)
+                                h.close()
+                            },
+                            onCancel = {
+                                finish(false)
+                                h.close()
+                            }
+                        )
+                    }
+                }
+                handle.window.isAlwaysOnTop = true
+                handle.focusWindow()
+            } catch (_: Throwable) {
                 finish(false)
             }
         }
@@ -289,6 +372,282 @@ object ComposeConfirmDialog {
         }
         if (SwingUtilities.isEventDispatchThread()) show.run() else SwingUtilities.invokeLater(show)
         return result
+    }
+}
+
+@Composable
+private fun ConfirmReleaseNotesDialogContent(
+    handle: ComposeWindowHandle,
+    title: String,
+    heading: String,
+    subtitle: String,
+    metaSummary: String,
+    initialMarkdown: String,
+    repoHtmlUrl: String,
+    releaseLoader: Supplier<CompletableFuture<ReleaseInfo>>?,
+    confirmLabel: String,
+    cancelLabel: String,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val colors = LocalSaltColors.current
+    val typo = LocalSaltTypography.current
+    val scope = rememberCoroutineScope()
+    val scroll = rememberScrollState()
+
+    var loading by remember { mutableStateOf(releaseLoader != null) }
+    var loadError by remember { mutableStateOf("") }
+    var markdown by remember { mutableStateOf(initialMarkdown.trim()) }
+    var resolvedVersion by remember { mutableStateOf("") }
+    var resolvedDate by remember { mutableStateOf("") }
+    var resolvedPrerelease by remember { mutableStateOf(false) }
+    var loadGen by remember { mutableStateOf(0L) }
+
+    fun triggerLoad() {
+        val loader = releaseLoader ?: return
+        val nextGen = loadGen + 1L
+        loadGen = nextGen
+        loading = true
+        loadError = ""
+        val future = try {
+            loader.get()
+        } catch (ex: Throwable) {
+            CompletableFuture.failedFuture(ex)
+        }
+        future.whenComplete { rel, err ->
+            scope.launch {
+                if (loadGen != nextGen) return@launch
+                loading = false
+                if (err != null) {
+                    val cause = if (err is CompletionException && err.cause != null) err.cause else err
+                    loadError = cause?.message?.takeIf { it.isNotBlank() } ?: "获取该版本更新日志失败"
+                } else if (rel != null) {
+                    resolvedVersion = rel.displayVersion() ?: ""
+                    resolvedDate = ReleaseHistoryFormatter.formatPublishedDate(rel.publishedAt())
+                    resolvedPrerelease = rel.prerelease()
+                    markdown = ReleaseHistoryFormatter.normalizeReleaseNotes(rel)
+                    loadError = ""
+                } else {
+                    markdown = ""
+                    loadError = ""
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(releaseLoader) {
+        if (releaseLoader != null) {
+            triggerLoad()
+        }
+    }
+
+    val effectiveHeading = if (resolvedVersion.isNotBlank() && !heading.contains(resolvedVersion)) {
+        "$heading  $resolvedVersion"
+    } else {
+        heading
+    }
+
+    val effectiveMeta = buildString {
+        if (metaSummary.isNotBlank()) {
+            append(metaSummary.trim())
+        }
+        if (resolvedVersion.isNotBlank() && !metaSummary.contains(resolvedVersion)) {
+            if (isNotEmpty()) append('\n')
+            append("最新版本：").append(resolvedVersion)
+            if (resolvedDate.isNotBlank()) {
+                append("  ·  发布于 ").append(resolvedDate)
+            }
+            if (resolvedPrerelease) {
+                append("（预发布版本）")
+            }
+        }
+    }
+
+    val parsedDoc = remember(markdown) {
+        if (markdown.isNotBlank()) MarkdownDocument.parse(markdown) else null
+    }
+    val renderItems = remember(parsedDoc, repoHtmlUrl) {
+        if (parsedDoc != null) groupMarkdownBlocksForRender(parsedDoc.blocks(), repoHtmlUrl) else emptyList()
+    }
+    val openHref: (String) -> Unit = { href ->
+        val trimmed = href.trim()
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            DesktopUtil.open(trimmed)
+        } else if (repoHtmlUrl.isNotBlank() && trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+            val base = repoHtmlUrl.trimEnd('/')
+            DesktopUtil.open("$base/blob/HEAD/${trimmed.trimStart('/')}")
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.surface)
+            .border(1.dp, colors.windowBorder)
+            .onPreviewKeyEvent { evt ->
+                if (evt.type == KeyEventType.KeyDown) {
+                    when (evt.key) {
+                        Key.Escape -> { onCancel(); true }
+                        Key.Enter, Key.NumPadEnter -> { onConfirm(); true }
+                        else -> false
+                    }
+                } else false
+            }
+    ) {
+        ComposeWindowTitleBar(window = handle.window, title = title, onClose = onCancel)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (effectiveHeading.isNotBlank()) {
+                BasicText(text = effectiveHeading, style = typo.h3)
+            }
+            if (subtitle.isNotBlank()) {
+                BasicText(text = subtitle, style = typo.body.copy(color = colors.muted))
+            }
+            if (effectiveMeta.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surfaceAlt)
+                        .border(1.dp, colors.divider, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    BasicText(
+                        text = effectiveMeta,
+                        style = typo.meta.copy(color = colors.muted, lineHeight = typo.meta.fontSize * 1.45f)
+                    )
+                }
+            }
+
+            // Scrollable Release Notes Markdown card
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surfaceAlt)
+                    .border(1.dp, colors.border, RoundedCornerShape(12.dp))
+                    .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(end = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ChecklistVectorIcon(colors.accentBlue, size = 14.dp)
+                    BasicText(
+                        text = if (resolvedVersion.isNotBlank()) "更新日志 $resolvedVersion" else "更新日志",
+                        style = typo.bodyBold.copy(color = colors.text)
+                    )
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    when {
+                        loading -> {
+                            Box(
+                                modifier = Modifier.fillMaxSize().padding(end = 10.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                BasicText(
+                                    text = "正在加载该版本更新日志…",
+                                    style = typo.body.copy(color = colors.muted)
+                                )
+                            }
+                        }
+                        loadError.isNotBlank() -> {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(end = 10.dp, top = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                BasicText(
+                                    text = "更新日志获取失败：$loadError",
+                                    style = typo.body.copy(color = colors.danger)
+                                )
+                                SaltButton(
+                                    text = "重新加载",
+                                    onClick = { triggerLoad() },
+                                    modifier = Modifier.height(32.dp)
+                                )
+                            }
+                        }
+                        renderItems.isEmpty() -> {
+                            Box(
+                                modifier = Modifier.fillMaxSize().padding(end = 10.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                BasicText(
+                                    text = ReleaseHistoryFormatter.EMPTY_RELEASE_NOTES_PLACEHOLDER,
+                                    style = typo.body.copy(color = colors.muted)
+                                )
+                            }
+                        }
+                        else -> {
+                            val cache = remember {
+                                dev.saltupdater.core.MediaByteCache(
+                                    dev.saltupdater.core.HttpMediaRepository(dev.saltupdater.MainPlugin.get()?.settings())
+                                )
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .saltScrollSpeed(scroll)
+                                    .verticalScroll(scroll)
+                                    .padding(end = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                for (ri in renderItems) {
+                                    when (ri) {
+                                        is MarkdownRenderItem.BadgeRow -> BadgeRowView(
+                                            badges = ri.badges,
+                                            repoHtmlUrl = repoHtmlUrl,
+                                            mediaByteCache = cache,
+                                            onLinkClick = openHref
+                                        )
+                                        is MarkdownRenderItem.Single -> MarkdownBlockItem(
+                                            block = ri.block,
+                                            repoHtmlUrl = repoHtmlUrl,
+                                            mediaByteCache = cache,
+                                            onLinkClick = openHref
+                                        )
+                                    }
+                                }
+                            }
+                            SaltAutoHideVerticalScrollbar(
+                                scrollState = scroll,
+                                modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight()
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SaltButton(
+                text = cancelLabel,
+                primary = false,
+                onClick = onCancel,
+                modifier = Modifier.height(36.dp)
+            )
+            Spacer(Modifier.padding(horizontal = 5.dp))
+            SaltButton(
+                text = confirmLabel,
+                primary = true,
+                onClick = onConfirm,
+                modifier = Modifier.height(36.dp)
+            )
+        }
     }
 }
 

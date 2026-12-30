@@ -13,6 +13,7 @@ public record FestivalDefinition(
         int dayOrNth,
         int dayOfWeekIso,
         String ruleDisplayText,
+        String shortIntro,
         String greetingTitle,
         String greetingBody,
         String visualThemeId,
@@ -20,6 +21,29 @@ public record FestivalDefinition(
         String visualSummary,
         boolean enabled
 ) {
+    /** Backward-compatible 15-arg constructor defaulting shortIntro to greetingBody. */
+    public FestivalDefinition(
+            String festivalId,
+            String chineseName,
+            String englishName,
+            DateType dateType,
+            Category category,
+            int month,
+            int dayOrNth,
+            int dayOfWeekIso,
+            String ruleDisplayText,
+            String greetingTitle,
+            String greetingBody,
+            String visualThemeId,
+            String animationThemeId,
+            String visualSummary,
+            boolean enabled
+    ) {
+        this(festivalId, chineseName, englishName, dateType, category,
+                month, dayOrNth, dayOfWeekIso, ruleDisplayText,
+                greetingBody, greetingTitle, greetingBody,
+                visualThemeId, animationThemeId, visualSummary, enabled);
+    }
     public enum DateType {
         GREGORIAN("公历"),
         LUNAR("农历"),

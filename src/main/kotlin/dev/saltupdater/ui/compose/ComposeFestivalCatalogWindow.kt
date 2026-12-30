@@ -347,8 +347,11 @@ private fun FestivalCatalogScreen(
                                 style = typo.meta.copy(color = colors.muted)
                             )
                             BasicText(
-                                text = "视觉主题：${fest.visualSummary()}",
-                                style = typo.meta.copy(color = colors.textFaint)
+                                text = fest.shortIntro(),
+                                style = typo.meta.copy(
+                                    color = colors.textFaint,
+                                    lineHeight = typo.meta.fontSize * 1.45f
+                                )
                             )
                         }
 

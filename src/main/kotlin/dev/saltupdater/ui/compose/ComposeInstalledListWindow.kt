@@ -123,6 +123,7 @@ private fun InstalledListScreen(
     val typo = LocalSaltTypography.current
     var state by remember { mutableStateOf(controller.state()) }
     val listState = rememberLazyListState()
+    SaltSortScrollResetEffect(state.sortMode, listState)
 
     DisposableEffect(controller) {
         val sub = controller.subscribe(Consumer<InstalledListState> { next ->
@@ -387,7 +388,7 @@ private fun InstalledAvatar(url: String, initial: String, mediaByteCache: MediaB
     }
     DisposableEffect(url, mediaByteCache) {
         val sub = if (bmp == null && url.isNotBlank() && mediaByteCache != null) {
-            ComposeMediaLoader.loadAsync(url, mediaByteCache) { loaded, _ ->
+            ComposeMediaLoader.loadAsync(url, mediaByteCache, ComposeMediaLoader.MediaPriority.AVATAR) { loaded, _ ->
                 if (loaded != null) bmp = loaded
             }
         } else null

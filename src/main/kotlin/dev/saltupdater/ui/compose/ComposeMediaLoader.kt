@@ -51,17 +51,28 @@ import javax.swing.SwingUtilities
 
 /**
  * Compose image decoding & display adapter backed directly by the shared
- * UI-agnostic [MediaByteCache] (64 entries / 32MB LRU + atomic in-flight dedup).
+ * UI-agnostic [MediaByteCache] (256 entries / 48MB LRU + disk cache + atomic in-flight dedup).
  *
- * Maintains a strictly bounded decoded [ImageBitmap] LRU (48 entries / 24MB)
- * so recomposition never triggers repeat downloads or repeat decodes.
+ * Maintains a strictly bounded decoded [ImageBitmap] LRU (192 entries / 48MB) and
+ * isolates lightweight avatar/icon fetches onto a dedicated [avatarPool] so heavy
+ * README images or slow badges never head-of-line block plugin list avatars.
  */
 object ComposeMediaLoader {
-    private const val MAX_DECODED_ENTRIES = 48
-    private const val MAX_DECODED_BYTES = 24L * 1024L * 1024L
-    private const val MAX_RENDER_DIM = 1600
+    enum class MediaPriority {
+        AVATAR,
+        NORMAL
+    }
 
-    private val ioPool: ExecutorService = Executors.newFixedThreadPool(4) { r ->
+    private const val MAX_DECODED_ENTRIES = 192
+    private const val MAX_DECODED_BYTES = 48L * 1024L * 1024L
+    private const val MAX_RENDER_DIM = 1600
+    private const val SLOW_LOAD_LOG_MS = 1_500L
+
+    private val avatarPool: ExecutorService = Executors.newFixedThreadPool(6) { r ->
+        Thread(r, "spw-compose-avatar").apply { isDaemon = true }
+    }
+
+    private val ioPool: ExecutorService = Executors.newFixedThreadPool(6) { r ->
         Thread(r, "spw-compose-media").apply { isDaemon = true }
     }
 
@@ -117,7 +128,15 @@ object ComposeMediaLoader {
         url: String,
         mediaByteCache: MediaByteCache,
         onResult: (ImageBitmap?, String?) -> Unit
+    ): MediaByteCache.Subscription = loadAsync(url, mediaByteCache, MediaPriority.NORMAL, onResult)
+
+    fun loadAsync(
+        url: String,
+        mediaByteCache: MediaByteCache,
+        priority: MediaPriority,
+        onResult: (ImageBitmap?, String?) -> Unit
     ): MediaByteCache.Subscription {
+        val startMs = System.currentTimeMillis()
         val cancelled = AtomicBoolean(false)
         val sub = object : MediaByteCache.Subscription {
             override fun cancel() { cancelled.set(true) }
@@ -159,10 +178,12 @@ object ComposeMediaLoader {
         }
 
         if (owner) {
+            val targetPool = if (priority == MediaPriority.AVATAR) avatarPool else ioPool
             try {
                 // Use an uncancelled internal fetch so cancelling the first consumer
                 // never starves other concurrent waiters sharing [future].
-                mediaByteCache.fetchAsync(url, ioPool) { fetchResult ->
+                mediaByteCache.fetchAsync(url, targetPool) { fetchResult ->
+                    val decodeStartMs = System.currentTimeMillis()
                     val outcome = try {
                         if (fetchResult == null || !fetchResult.isSuccess) {
                             val msg = fetchResult?.errorMessage?.ifBlank { "图片加载失败" } ?: "图片加载失败"
@@ -177,6 +198,16 @@ object ComposeMediaLoader {
                         }
                     } catch (ex: Throwable) {
                         DecodeOutcome(null, ex.message ?: "图片解码失败")
+                    }
+
+                    val totalMs = System.currentTimeMillis() - startMs
+                    val decodeMs = System.currentTimeMillis() - decodeStartMs
+                    if (totalMs >= SLOW_LOAD_LOG_MS || outcome.bitmap == null) {
+                        dev.saltupdater.core.Log.info(
+                            "[MEDIA-LOAD] kind=$priority ok=${outcome.bitmap != null} totalMs=$totalMs " +
+                                "decodeMs=$decodeMs inFlight=${inFlightDecodes.size} " +
+                                "err=${outcome.errorMessage ?: "none"} url=${url.take(72)}"
+                        )
                     }
 
                     // Atomically publish to L2 LRU and remove in-flight entry BEFORE completing future

@@ -1,6 +1,7 @@
 package dev.saltupdater.ui;
 
 import dev.saltupdater.core.DesktopUtil;
+import dev.saltupdater.core.DownloadSpeedTracker;
 import dev.saltupdater.core.Downloader;
 import dev.saltupdater.core.GitHubClient;
 import dev.saltupdater.core.GitHubRepoItem;
@@ -84,8 +85,11 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
     private final Map<String, AtomicInteger> routerCalls = new ConcurrentHashMap<>();
     private final Map<String, Window> lastOpenedWindows = new ConcurrentHashMap<>();
 
+    private static final long RESUME_AUTO_CHECK_DELAY_MS = 1_800L;
+
     private volatile Window mainWindow;
     private volatile Window festivalAttachedWindow;
+    private volatile javax.swing.Timer pendingResumeAutoCheck;
     private volatile boolean closed;
 
     private static UiDispatcher edtDispatcher() {
@@ -117,7 +121,11 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
         this.theme = themeOverride != null
                 ? themeOverride
                 : new Theme(settings != null ? settings.fontFamily : "", settings != null ? settings.fontScale : 100);
-        this.sharedMediaCache = new MediaByteCache(new HttpMediaRepository(settings));
+        MediaByteCache mediaCache = new MediaByteCache(new HttpMediaRepository(settings));
+        if (service.paths() != null && service.paths().dataDir != null) {
+            mediaCache.withDiskCache(service.paths().dataDir.resolve("media-cache"));
+        }
+        this.sharedMediaCache = mediaCache;
         this.githubClient = new GitHubClient(settings);
         this.steamClient = new SteamWorkshopClient(settings);
         this.readmeRepository = new HttpReadmeRepository(settings);
@@ -281,6 +289,22 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                     }
 
                     @Override
+                    public CompletableFuture<List<dev.saltupdater.core.ReleaseInfo>> fetchReleases(ModRow row) {
+                        if (closed || row == null) {
+                            return CompletableFuture.completedFuture(List.of());
+                        }
+                        dev.saltupdater.core.RepoStore.GitHubRepo repo = row.repo != null
+                                ? row.repo
+                                : dev.saltupdater.core.RepoStore.normalize(row.repoUrl);
+                        return service.fetchReleases(repo);
+                    }
+
+                    @Override
+                    public CompletableFuture<?> onInstallRelease(ModRow row, dev.saltupdater.core.ReleaseInfo release) {
+                        return installModReleaseWithPrompts(row, release);
+                    }
+
+                    @Override
                     public CompletableFuture<?> onEditRepo(ModRow row) {
                         return editRepoWithPrompt(row);
                     }
@@ -307,6 +331,11 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                         String title = (row != null && row.mod != null) ? row.mod.displayName() : "README";
                         String slug = (row != null && row.repo != null) ? row.repo.slug() : extractRepoSlug(repoUrl);
                         openReadme(title, slug, repoUrl, null);
+                    }
+
+                    @Override
+                    public void onOpenChangelog(ModRow row) {
+                        openChangelog(row);
                     }
 
                     @Override
@@ -347,7 +376,21 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                     @Override
                     public void onInstallGitHub(GitHubRepoItem item) {
                         if (item == null || closed) return;
-                        installMarketRepoWithPrompts(item);
+                        installMarketRepoWithPrompts(item, null);
+                    }
+
+                    @Override
+                    public CompletableFuture<List<dev.saltupdater.core.ReleaseInfo>> fetchReleases(GitHubRepoItem item) {
+                        if (closed || item == null) {
+                            return CompletableFuture.completedFuture(List.of());
+                        }
+                        return service.fetchReleases(item.repo());
+                    }
+
+                    @Override
+                    public void onInstallGitHubRelease(GitHubRepoItem item, dev.saltupdater.core.ReleaseInfo release) {
+                        if (item == null || closed) return;
+                        installMarketRepoWithPrompts(item, release);
                     }
 
                     @Override
@@ -389,6 +432,7 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
 
                     @Override
                     public void onCheckAll() {
+                        cancelPendingResumeAutoCheck();
                         service.checkAll(serviceListener, true)
                                 .whenComplete((v, err) -> syncAllFromService());
                     }
@@ -446,6 +490,7 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
 
                     @Override
                     public CompletableFuture<?> onCheckAll() {
+                        cancelPendingResumeAutoCheck();
                         return service.checkAll(serviceListener, UpdateService.CheckSource.MANUAL)
                                 .whenComplete((v, err) -> syncAllFromService());
                     }
@@ -609,9 +654,38 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
             attachAndNotifyFestivalManager(opened, userInitiated);
         }
         if (checkNow) {
-            mainController.triggerAutoCheckAll();
+            if (sleepJumpMs > 0L) {
+                scheduleDelayedResumeAutoCheck(sleepJumpMs);
+            } else {
+                cancelPendingResumeAutoCheck();
+                mainController.triggerAutoCheckAll();
+            }
         }
         return opened;
+    }
+
+    private void scheduleDelayedResumeAutoCheck(long sleepJumpMs) {
+        cancelPendingResumeAutoCheck();
+        Log.info("[CHECK] post-resume delayed auto-check scheduled delayMs=" + RESUME_AUTO_CHECK_DELAY_MS
+                + " sleepJumpMs=" + sleepJumpMs);
+        javax.swing.Timer timer = new javax.swing.Timer((int) RESUME_AUTO_CHECK_DELAY_MS, evt -> {
+            pendingResumeAutoCheck = null;
+            if (!closed && mainWindow != null && !service.isCheckInFlight()) {
+                Log.info("[CHECK] firing post-resume delayed auto-check");
+                mainController.triggerAutoCheckAll();
+            }
+        });
+        timer.setRepeats(false);
+        pendingResumeAutoCheck = timer;
+        timer.start();
+    }
+
+    private void cancelPendingResumeAutoCheck() {
+        javax.swing.Timer existing = pendingResumeAutoCheck;
+        pendingResumeAutoCheck = null;
+        if (existing != null) {
+            existing.stop();
+        }
     }
 
     /** Production entrypoint for opening directly to the Market tab via MainWindowRouter. */
@@ -717,14 +791,12 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
         if (closed) return null;
         DownloadWindowRouter.Mode mode = DownloadWindowRouter.defaultMode();
         recordRouterCall("download");
-        Log.info("ProductionWindowCoordinator.openDownloadManager -> DownloadWindowRouter mode=" + mode);
-        Window opened = DownloadWindowRouter.open(
+        Log.info("ProductionWindowCoordinator.openDownloadManager -> DownloadWindowRouter mode=" + mode
+                + " sharedControllerTasks=" + downloadController.state().totalCount());
+        Window opened = DownloadWindowRouter.openWithController(
                 ownerFrame(),
                 theme,
-                downloadTasks,
-                downloadDetails,
-                downloadStartedAt,
-                service,
+                downloadController,
                 () -> mainController.markSubWindowClosed("download-manager"),
                 err -> Log.warn("DownloadWindowRouter 打开 Compose 失败: " + err)
         );
@@ -801,6 +873,48 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
         return opened;
     }
 
+    /**
+     * Opens an installed plugin's release notes / changelog via the unified
+     * {@link ReadmeWindowRouter} / {@code ComposeReadmeWindow} reader.
+     */
+    public Window openChangelog(ModRow row) {
+        if (closed || row == null || row.mod == null) return null;
+        ModRow.StateSnapshot snap = row.liveSnapshot();
+        String pluginId = row.mod.id != null ? row.mod.id : "";
+        String pluginName = row.mod.displayName() != null && !row.mod.displayName().isBlank()
+                ? row.mod.displayName() : pluginId;
+        String version = snap.release() != null ? snap.release().displayVersion()
+                : (row.mod.version != null ? row.mod.version : "");
+        String repoUrl = snap.repoUrl() != null ? snap.repoUrl() : "";
+        String repoSlug = snap.repo() != null ? snap.repo().slug() : extractRepoSlug(repoUrl);
+        String releaseUrl = (snap.release() != null && snap.release().htmlUrl() != null && !snap.release().htmlUrl().isBlank())
+                ? snap.release().htmlUrl() : repoUrl;
+        String markdown = (snap.release() != null && snap.release().body() != null)
+                ? snap.release().body() : "";
+        recordRouterCall("changelog");
+        Log.info("ProductionWindowCoordinator.openChangelog -> ReadmeWindowRouter plugin=" + pluginId
+                + " version=" + version + " len=" + markdown.length());
+        Window opened = ReadmeWindowRouter.openChangelog(
+                mainWindow,
+                theme,
+                sharedMediaCache,
+                service.settings(),
+                readmeRepository,
+                pluginId,
+                pluginName,
+                version,
+                repoSlug,
+                repoUrl,
+                releaseUrl,
+                markdown,
+                err -> Log.warn("ReadmeWindowRouter 打开更新日志阅读器失败: " + err)
+        );
+        if (opened != null) {
+            lastOpenedWindows.put("changelog:" + pluginId, opened);
+        }
+        return opened;
+    }
+
     public void openTokenGuide() {
         openTokenGuideWindow();
     }
@@ -846,14 +960,20 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
 
     private void handleProgress(ModRow row, Downloader.Progress progress) {
         if (row == null || progress == null) return;
-        trackDownload(row, row.message);
+        String formattedDetail = DownloadSpeedTracker.formatProgressDetail(
+                progress.done(),
+                progress.total(),
+                progress.bytesPerSecond(),
+                progress.bytesPerSecond() > 0.0
+        );
+        trackDownload(row, formattedDetail);
         downloadController.onProgressUpdate(
                 row.mod != null ? row.mod.id : "",
                 progress.percent(),
                 progress.done(),
                 progress.total(),
                 progress.bytesPerSecond(),
-                row.message
+                formattedDetail
         );
     }
 
@@ -870,52 +990,103 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
         if (row == null || row.mod == null) return;
         downloadStartedAt.putIfAbsent(row.mod.id, System.currentTimeMillis());
         downloadTasks.removeIf(existing -> existing != row && existing.mod != null && existing.mod.id.equals(row.mod.id));
+        boolean added = false;
         if (!downloadTasks.contains(row)) {
             downloadTasks.add(0, row);
+            added = true;
         }
         if (detail != null) {
             downloadDetails.put(row, detail);
+        }
+        if (added || row.status == ModRow.Status.ERROR || row.status == ModRow.Status.CANCELLED) {
+            Log.info("[DL-TRACK] taskId=" + row.mod.id + " source=" + row.lastActivity
+                    + " status=" + row.status + " added=" + added
+                    + (row.error != null ? " errCode=" + row.error.code() : ""));
         }
         downloadController.onStructuralOrTerminalChange();
     }
 
     /**
-     * Exact 1.8.1 Market GitHub installation workflow:
-     * confirm("从 GitHub 安装插件") -> askRestart -> service.installFromRepo ->
+     * Exact 1.8.1 Market GitHub installation workflow (latest or selected historical Release):
+     * confirm("从 GitHub 安装插件") -> askRestart -> service.installFromRepo(item, selectedRelease) ->
      * record repo mapping -> DIRECT(restart or toast) / DEFERRED(exitForDeferredInstall or info) / FAILED(showError).
      */
     public CompletableFuture<Void> installMarketRepoWithPrompts(GitHubRepoItem item) {
+        return installMarketRepoWithPrompts(item, null);
+    }
+
+    public CompletableFuture<Void> installMarketRepoWithPrompts(GitHubRepoItem item,
+                                                                dev.saltupdater.core.ReleaseInfo selectedRelease) {
         if (closed || item == null) {
             return CompletableFuture.completedFuture(null);
         }
-        String details = "仓库：" + item.htmlUrl() + "\n"
-                + "目标：最新 Release\n"
-                + "说明：" + item.shortDescription(260) + "\n\n"
-                + "如果插件已经安装，会走更新流程；新插件安装完成后需要重启 Salt Player 才会加载。";
-        return prompter.confirm(
+        String targetLabel = selectedRelease != null ? selectedRelease.displayVersion() : "最新 Release";
+        StringBuilder meta = new StringBuilder();
+        meta.append("仓库：").append(item.htmlUrl()).append('\n');
+        meta.append("目标版本：").append(targetLabel);
+        if (selectedRelease != null) {
+            String date = ReleaseHistoryFormatter.formatPublishedDate(selectedRelease.publishedAt());
+            if (!date.isEmpty()) {
+                meta.append("  ·  发布于 ").append(date);
+            }
+            if (selectedRelease.prerelease()) {
+                meta.append("（预发布版本）");
+            }
+        }
+        String dialogTitle = selectedRelease != null ? "安装指定版本" : "从 GitHub 安装插件";
+        String dialogHeading = selectedRelease != null
+                ? item.fullName() + "  " + selectedRelease.displayVersion()
+                : item.fullName();
+        String dialogSubtitle = selectedRelease != null
+                ? "将下载该仓库的指定 Release（" + selectedRelease.displayVersion() + "）安装包并安装；如已安装则会替换为该版本。"
+                : "将通过该仓库的最新 Release 下载安装包并安装。Steam 源不参与这个操作。";
+
+        java.util.concurrent.atomic.AtomicReference<dev.saltupdater.core.ReleaseInfo> resolvedLatest =
+                new java.util.concurrent.atomic.AtomicReference<>(selectedRelease);
+        java.util.function.Supplier<CompletableFuture<dev.saltupdater.core.ReleaseInfo>> loader =
+                selectedRelease != null ? null : () -> service.fetchReleases(item.repo())
+                        .thenApply(list -> {
+                            dev.saltupdater.core.ReleaseInfo newest = GitHubClient.newestByPublished(list);
+                            if (newest != null) {
+                                resolvedLatest.set(newest);
+                            }
+                            return newest;
+                        });
+
+        return prompter.confirmWithReleaseNotes(
                 ownerFrame(),
-                "从 GitHub 安装插件",
-                item.fullName(),
-                "将通过该仓库的最新 Release 下载安装包并安装。Steam 源不参与这个操作。",
-                details,
+                dialogTitle,
+                dialogHeading,
+                dialogSubtitle,
+                meta.toString(),
+                ReleaseHistoryFormatter.normalizeReleaseNotes(selectedRelease),
+                item.htmlUrl(),
+                loader,
                 "下载并安装",
                 "取消"
         ).thenCompose(accepted -> {
             if (!Boolean.TRUE.equals(accepted) || closed) {
                 return CompletableFuture.completedFuture(null);
             }
-            return askRestart("安装 " + item.fullName()).thenCompose(restart -> {
+            dev.saltupdater.core.ReleaseInfo targetRelease = resolvedLatest.get();
+            String verSuffix = targetRelease != null ? " " + targetRelease.displayVersion() : "";
+            return askRestart("安装 " + item.fullName() + verSuffix).thenCompose(restart -> {
                 if (closed) {
                     return CompletableFuture.completedFuture(null);
                 }
                 boolean useRestart = Boolean.TRUE.equals(restart);
                 boolean previousRestart = service.settings().autoRestart;
                 service.settings().autoRestart = useRestart;
-                mainController.showNotice("正在准备安装 " + item.fullName());
-                return service.installFromRepo(item, serviceListener).handle((result, failure) -> {
+                mainController.showNotice("正在准备安装 " + item.fullName() + verSuffix);
+                return service.installFromRepo(item, targetRelease, serviceListener).handle((result, failure) -> {
                     service.settings().autoRestart = previousRestart;
                     if (failure != null) {
-                        prompter.showError(ownerFrame(), "市场安装失败", toUpdateError(failure));
+                        dev.saltupdater.core.UpdateError err = toUpdateError(failure);
+                        if (!"DL-CANCELLED".equals(err.code())) {
+                            prompter.showError(ownerFrame(), "市场安装失败", err);
+                        } else {
+                            mainController.showNotice("下载已取消");
+                        }
                         syncAllFromService();
                         return null;
                     }
@@ -950,6 +1121,99 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                             prompter.showError(ownerFrame(), "安装失败",
                                     outcome.error() != null ? outcome.error()
                                             : dev.saltupdater.core.UpdateError.of("MARKET-INSTALL", "安装失败", "查看日志并重试。"));
+                        }
+                    }
+                    return null;
+                });
+            });
+        });
+    }
+
+    /**
+     * Downloads and installs a specific historical Release for an already-installed plugin
+     * (supports downgrade, reinstall, or version switch without marking it as latest).
+     */
+    public CompletableFuture<Void> installModReleaseWithPrompts(ModRow row,
+                                                                dev.saltupdater.core.ReleaseInfo selectedRelease) {
+        if (closed || row == null || row.mod == null || selectedRelease == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        int cmp = ReleaseHistoryFormatter.compareToInstalled(row.mod.version, selectedRelease);
+        String actionWord = cmp < 0 ? "降级" : (cmp == 0 ? "重装" : "切换");
+        StringBuilder meta = new StringBuilder();
+        meta.append("模组：").append(row.mod.displayName()).append(" (").append(row.mod.id).append(")\n");
+        meta.append("版本：").append(row.mod.version).append("  ->  ").append(selectedRelease.displayVersion());
+        String date = ReleaseHistoryFormatter.formatPublishedDate(selectedRelease.publishedAt());
+        if (!date.isEmpty()) {
+            meta.append("  ·  发布于 ").append(date);
+        }
+        if (selectedRelease.prerelease()) {
+            meta.append("（预发布版本）");
+        }
+        String repoUrl = row.repo != null ? row.repo.htmlUrl() : (row.repoUrl != null ? row.repoUrl : "");
+        return prompter.confirmWithReleaseNotes(
+                ownerFrame(),
+                "确认" + actionWord + "到指定版本",
+                row.mod.displayName() + "  " + row.mod.version + " -> " + selectedRelease.displayVersion(),
+                "将从 GitHub 下载指定历史版本安装包并替换当前插件；不会将该版本标记为最新版本。",
+                meta.toString(),
+                ReleaseHistoryFormatter.normalizeReleaseNotes(selectedRelease),
+                repoUrl,
+                null,
+                "下载并" + actionWord,
+                "取消"
+        ).thenCompose(accepted -> {
+            if (!Boolean.TRUE.equals(accepted) || closed) {
+                return CompletableFuture.completedFuture(null);
+            }
+            return askRestart(actionWord + " " + row.mod.displayName() + " 至 " + selectedRelease.displayVersion()).thenCompose(restart -> {
+                if (closed) {
+                    return CompletableFuture.completedFuture(null);
+                }
+                boolean useRestart = Boolean.TRUE.equals(restart);
+                boolean previousRestart = service.settings().autoRestart;
+                service.settings().autoRestart = useRestart;
+                mainController.showNotice("正在准备" + actionWord + " " + row.mod.displayName() + " " + selectedRelease.displayVersion());
+                return service.installReleaseForMod(row, selectedRelease, serviceListener).handle((result, failure) -> {
+                    service.settings().autoRestart = previousRestart;
+                    if (failure != null) {
+                        dev.saltupdater.core.UpdateError err = toUpdateError(failure);
+                        if (!"DL-CANCELLED".equals(err.code())) {
+                            prompter.showError(ownerFrame(), "历史版本安装失败", err);
+                        } else {
+                            mainController.showNotice("下载已取消");
+                        }
+                        syncAllFromService();
+                        return null;
+                    }
+                    if (result == null || result.outcome() == null) {
+                        syncAllFromService();
+                        return null;
+                    }
+                    InstallService.InstallOutcome outcome = result.outcome();
+                    switch (outcome.status()) {
+                        case DIRECT -> {
+                            service.refresh();
+                            syncAllFromService();
+                            if (useRestart) {
+                                restartApplication("安装完成，正在重启 Salt Player...");
+                            } else {
+                                Host.toast(result.name() + " 已" + actionWord + "至 " + result.version(), Host.ToastType.SUCCESS);
+                            }
+                        }
+                        case DEFERRED -> {
+                            syncAllFromService();
+                            if (useRestart) {
+                                exitForDeferredInstall();
+                            } else {
+                                prompter.info(ownerFrame(), "已加入退出后安装", outcome.message());
+                            }
+                        }
+                        case FAILED -> {
+                            syncAllFromService();
+                            prompter.showError(ownerFrame(), "历史版本安装失败",
+                                    outcome.error() != null ? outcome.error()
+                                            : dev.saltupdater.core.UpdateError.of("RELEASE-INSTALL", "安装失败", "查看日志并重试。"));
                         }
                     }
                     return null;
@@ -1080,25 +1344,29 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
         if (closed || row == null || row.release == null) {
             return CompletableFuture.completedFuture(null);
         }
-        StringBuilder details = new StringBuilder();
-        details.append("仓库：").append(row.repo == null ? row.repoUrl : row.repo.htmlUrl()).append('\n');
-        details.append("版本：").append(row.mod.version).append("  ->  ").append(row.release.displayVersion()).append('\n');
+        String repoUrl = row.repo == null ? (row.repoUrl != null ? row.repoUrl : "") : row.repo.htmlUrl();
+        StringBuilder meta = new StringBuilder();
+        meta.append("仓库：").append(repoUrl).append('\n');
+        meta.append("版本：").append(row.mod.version).append("  ->  ").append(row.release.displayVersion());
+        String date = ReleaseHistoryFormatter.formatPublishedDate(row.release.publishedAt());
+        if (!date.isEmpty()) {
+            meta.append("  ·  发布于 ").append(date);
+        }
         if (row.release.prerelease()) {
-            details.append("这是一个预发布版本（Pre-release）。\n");
+            meta.append("（预发布版本）");
         }
         if (row.release.assets().isEmpty()) {
-            details.append("Release 中没有可下载资产。\n");
+            meta.append("\n注意：Release 中没有可下载资产。");
         }
-        String notes = row.release.body();
-        if (notes != null && !notes.isBlank()) {
-            details.append('\n').append(notes.length() > 800 ? notes.substring(0, 800) + "..." : notes);
-        }
-        return prompter.confirm(
+        return prompter.confirmWithReleaseNotes(
                 ownerFrame(),
                 "确认下载更新",
                 row.mod.displayName() + "  " + row.mod.version + " -> " + row.release.displayVersion(),
                 "将从 GitHub 下载最新 .spmod，下载完成后还会再次确认是否安装。",
-                details.toString(),
+                meta.toString(),
+                ReleaseHistoryFormatter.normalizeReleaseNotes(row.release),
+                repoUrl,
+                null,
                 "下载更新",
                 "取消"
         ).thenCompose(accepted -> {
@@ -1444,14 +1712,21 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                 || (row.status == ModRow.Status.ERROR && row.hasUpdate());
     }
 
-    private static boolean isDownloadTask(ModRow row) {
-        return row.status == ModRow.Status.DOWNLOADING
-                || row.status == ModRow.Status.DOWNLOADED
-                || row.status == ModRow.Status.INSTALLING
-                || row.status == ModRow.Status.INSTALLED
-                || row.status == ModRow.Status.DEFERRED
-                || row.status == ModRow.Status.CANCELLED
-                || row.status == ModRow.Status.ERROR;
+    static boolean isDownloadTask(ModRow row) {
+        if (row == null || row.status == null) {
+            return false;
+        }
+        ModRow.ActivitySource src = row.lastActivity;
+        // Strict isolation: callbacks produced by update checks NEVER enter the Download Manager.
+        if (src == ModRow.ActivitySource.CHECK) {
+            return false;
+        }
+        return switch (row.status) {
+            case DOWNLOADING, DOWNLOADED, INSTALLING, DEFERRED -> true;
+            case INSTALLED, CANCELLED, ERROR -> src == ModRow.ActivitySource.DOWNLOAD
+                    || src == ModRow.ActivitySource.INSTALL;
+            default -> false;
+        };
     }
 
     private ModRow findInstalledRowForMarket(MarketItemSnapshot snap) {
@@ -1623,6 +1898,7 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        cancelPendingResumeAutoCheck();
         festivalManager.close();
         solarTermManager.close();
         mainController.disposeWindowObservers();

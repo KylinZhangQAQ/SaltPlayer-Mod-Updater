@@ -143,10 +143,104 @@ object ComposeReadmeWindow {
     ): ComposeWindowHandle {
         val safeName = pluginName?.takeIf { it.isNotBlank() } ?: "插件"
         val safeRepoUrl = repoHtmlUrl ?: ""
-        val safeRepoFull = repoFullName ?: ""
         val key = windowKeyOverride ?: "readme:${safeRepoUrl.ifBlank { safeName }}"
+        val initialWebUrl = DesktopUtil.githubReadmeUrl(safeRepoUrl)
+        return openDocumentInternal(
+            owner = owner,
+            theme = theme,
+            mediaByteCache = mediaByteCache,
+            repository = repository,
+            pluginName = safeName,
+            repoFullName = repoFullName ?: "",
+            repoHtmlUrl = safeRepoUrl,
+            document = document,
+            documentLabel = "README",
+            windowTitle = "$safeName — README",
+            initialWebUrl = initialWebUrl,
+            windowKey = key,
+            loadRemoteIfNull = true,
+            emptyFallbackText = "该插件未配置 GitHub 仓库地址，无法加载 README。",
+            themeStateOverride = themeStateOverride
+        )
+    }
 
+    /**
+     * Opens an installed plugin's release notes / changelog in the exact same
+     * standalone Markdown reader window used by Market README, with an isolated
+     * window key namespace ("changelog:...") so README and Changelog readers
+     * can coexist without interfering with each other.
+     */
+    @JvmStatic
+    fun openChangelog(
+        owner: Window?,
+        theme: Theme,
+        mediaByteCache: MediaByteCache,
+        repository: ReadmeRepository,
+        pluginId: String?,
+        pluginName: String?,
+        version: String?,
+        repoFullName: String?,
+        repoHtmlUrl: String?,
+        releaseUrl: String?,
+        changelogMarkdown: String?,
+        windowKeyOverride: String? = null,
+        themeStateOverride: ComposeThemeState? = null
+    ): ComposeWindowHandle {
+        val safeName = pluginName?.takeIf { it.isNotBlank() } ?: "插件"
+        val safeId = pluginId?.takeIf { it.isNotBlank() } ?: safeName
+        val safeVersion = version?.trim().orEmpty()
+        val label = if (safeVersion.isNotBlank()) "更新日志 $safeVersion" else "更新日志"
+        val key = windowKeyOverride ?: "changelog:$safeId"
+        val safeRepoUrl = repoHtmlUrl ?: ""
+        val webUrl = releaseUrl?.takeIf { it.isNotBlank() }
+            ?: DesktopUtil.githubReadmeUrl(safeRepoUrl)
+        val parsedDoc = if (changelogMarkdown != null && changelogMarkdown.isNotBlank()) {
+            MarkdownDocument.parse(changelogMarkdown)
+        } else {
+            MarkdownDocument.parse("当前版本暂无更新日志内容。")
+        }
+        // If a changelog window for this plugin is already open, refresh its document
+        // by closing the stale handle before opening so updated versions never show stale text.
         ComposeWindowRegistry.get(key)?.let { existing ->
+            existing.close()
+        }
+        return openDocumentInternal(
+            owner = owner,
+            theme = theme,
+            mediaByteCache = mediaByteCache,
+            repository = repository,
+            pluginName = safeName,
+            repoFullName = repoFullName ?: "",
+            repoHtmlUrl = safeRepoUrl,
+            document = parsedDoc,
+            documentLabel = label,
+            windowTitle = "$safeName — $label",
+            initialWebUrl = webUrl,
+            windowKey = key,
+            loadRemoteIfNull = false,
+            emptyFallbackText = "当前版本暂无更新日志内容。",
+            themeStateOverride = themeStateOverride
+        )
+    }
+
+    private fun openDocumentInternal(
+        owner: Window?,
+        theme: Theme,
+        mediaByteCache: MediaByteCache,
+        repository: ReadmeRepository,
+        pluginName: String,
+        repoFullName: String,
+        repoHtmlUrl: String,
+        document: MarkdownDocument?,
+        documentLabel: String,
+        windowTitle: String,
+        initialWebUrl: String,
+        windowKey: String,
+        loadRemoteIfNull: Boolean,
+        emptyFallbackText: String,
+        themeStateOverride: ComposeThemeState?
+    ): ComposeWindowHandle {
+        ComposeWindowRegistry.get(windowKey)?.let { existing ->
             existing.focusWindow()
             return existing
         }
@@ -154,20 +248,19 @@ object ComposeReadmeWindow {
         val controller = ReadmeController(repository, { action ->
             SwingUtilities.invokeLater(action)
         })
-        val initialWebUrl = DesktopUtil.githubReadmeUrl(safeRepoUrl)
         if (document != null) {
-            controller.setInitialDocument(document, safeRepoUrl, initialWebUrl)
-        } else if (safeRepoFull.isNotBlank() || safeRepoUrl.isNotBlank()) {
-            controller.loadRootReadme(safeRepoFull, safeRepoUrl, initialWebUrl)
+            controller.setInitialDocument(document, repoHtmlUrl, initialWebUrl)
+        } else if (loadRemoteIfNull && (repoFullName.isNotBlank() || repoHtmlUrl.isNotBlank())) {
+            controller.loadRootReadme(repoFullName, repoHtmlUrl, initialWebUrl)
         } else {
-            controller.setInitialDocument(MarkdownDocument.parse("该插件未配置 GitHub 仓库地址，无法加载 README。"), "", "")
+            controller.setInitialDocument(MarkdownDocument.parse(emptyFallbackText), repoHtmlUrl, initialWebUrl)
         }
 
         val themeState = themeStateOverride ?: ComposeThemeState.shared(theme)
 
         return ComposeWindowFactory.createOrFocus(
-            key = key,
-            title = "$safeName — README",
+            key = windowKey,
+            title = windowTitle,
             owner = owner,
             theme = theme,
             width = DEFAULT_WIDTH,
@@ -182,9 +275,10 @@ object ComposeReadmeWindow {
                     themeState = themeState,
                     controller = controller,
                     mediaByteCache = mediaByteCache,
-                    pluginName = safeName,
-                    repoFullName = safeRepoFull,
-                    repoHtmlUrl = safeRepoUrl
+                    pluginName = pluginName,
+                    repoFullName = repoFullName,
+                    repoHtmlUrl = repoHtmlUrl,
+                    documentLabel = documentLabel
                 )
             }
         }
@@ -199,7 +293,8 @@ private fun ReadmeReaderScreen(
     mediaByteCache: MediaByteCache,
     pluginName: String,
     repoFullName: String,
-    repoHtmlUrl: String
+    repoHtmlUrl: String,
+    documentLabel: String = "README"
 ) {
     val colors = LocalSaltColors.current
     val typo = LocalSaltTypography.current
@@ -343,7 +438,7 @@ private fun ReadmeReaderScreen(
     }
 
     val currentWebUrl = state.webUrl().orEmpty().ifBlank { DesktopUtil.githubReadmeUrl(repoHtmlUrl) }
-    val headerTitle = if (state.isRootReadme()) "$pluginName · README" else "$pluginName · ${state.docPath()}"
+    val headerTitle = if (state.isRootReadme()) "$pluginName · $documentLabel" else "$pluginName · ${state.docPath()}"
 
     Box(modifier = Modifier.fillMaxSize()) {
     Column(

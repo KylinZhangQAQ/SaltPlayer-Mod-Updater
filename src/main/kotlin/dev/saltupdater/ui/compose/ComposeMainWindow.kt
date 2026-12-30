@@ -352,7 +352,7 @@ private fun MainWindowScreen(
         ) {
             BasicText(
                 text = if (snap.activeDownloadCount > 0) {
-                    "正在下载 ${snap.activeDownloadCount} 个任务 · 点击查看"
+                    snap.activeDownloadSummary.ifBlank { "正在下载 ${snap.activeDownloadCount} 个任务 · 点击查看" }
                 } else {
                     "下载已完成 · 点击查看下载管理"
                 },
@@ -666,6 +666,7 @@ private fun MainInstalledSplitPane(
 ) {
     val colors = LocalSaltColors.current
     val typo = LocalSaltTypography.current
+    SaltSortScrollResetEffect(installedState.sortMode, listState)
     val cardShape = RoundedCornerShape(20.dp)
     // Seamless folder-tab join: top-left corner is square so the active "已安装插件" tab merges directly into the card
     val leftCardShape = RoundedCornerShape(topStart = 0.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 20.dp)
@@ -979,7 +980,7 @@ private fun MainInstalledSplitPane(
                             }
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 BasicText(
-                                    text = if (isDl && pct >= 0) "正在下载 $pct%" else plugin.bannerHeading,
+                                    text = if (isDl) (if (pct >= 0) "正在下载 $pct%" else "正在下载") else plugin.bannerHeading,
                                     style = typo.bodyBold
                                 )
                                 BasicText(
@@ -1004,19 +1005,34 @@ private fun MainInstalledSplitPane(
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        SaltButton("▶  打开插件", primary = true, enabled = plugin.canOpen, onClick = { detailController?.triggerOpenPlugin() }, modifier = Modifier.weight(1f).height(50.dp), textStyle = typo.primaryButton)
-                        SaltButton("卸载插件", enabled = plugin.canUninstall, onClick = { detailController?.triggerUninstall() }, modifier = Modifier.weight(1f).height(50.dp), textStyle = typo.primaryButton)
+                        SaltButton("▶  打开插件", primary = true, enabled = plugin.canOpen, onClick = { detailController?.triggerOpenPlugin() }, modifier = Modifier.weight(1f).height(46.dp), textStyle = typo.primaryButton)
+                        SaltButton("卸载插件", enabled = plugin.canUninstall, onClick = { detailController?.triggerUninstall() }, modifier = Modifier.weight(1f).height(46.dp), textStyle = typo.primaryButton)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SaltButton("检查更新", enabled = plugin.canCheck && !detailState.actionInFlight, onClick = { detailController?.triggerCheck() }, modifier = Modifier.weight(1f))
-                        SaltButton(plugin.updateButtonLabel.ifBlank { "更新" }, primary = true, enabled = plugin.canUpdate && !detailState.actionInFlight, onClick = { detailController?.triggerUpdate() }, modifier = Modifier.weight(1f))
-                        SaltButton("发布页", onClick = { detailController?.triggerOpenRelease() }, modifier = Modifier.weight(1f))
+                        SaltButton("检查更新", enabled = plugin.canCheck && !detailState.actionInFlight, onClick = { detailController?.triggerCheck() }, modifier = Modifier.weight(1f).height(36.dp))
+                        SaltReleaseSplitButton(
+                            identityKey = "installed:${plugin.pluginId}",
+                            text = plugin.updateButtonLabel.ifBlank { "更新" },
+                            installedVersion = plugin.installedVersion,
+                            onPrimaryClick = { detailController?.triggerUpdate() },
+                            fetchReleases = {
+                                detailController?.fetchReleasesForSelected()
+                                    ?: java.util.concurrent.CompletableFuture.completedFuture(emptyList())
+                            },
+                            onSelectRelease = { rel -> detailController?.triggerInstallRelease(rel) },
+                            primary = true,
+                            primaryEnabled = plugin.canUpdate && !detailState.actionInFlight,
+                            menuEnabled = plugin.repoUrl.isNotBlank() && !isDl && !detailState.actionInFlight,
+                            modifier = Modifier.weight(1.25f).height(36.dp),
+                            arrowWidth = 28.dp
+                        )
+                        SaltButton("发布页", onClick = { detailController?.triggerOpenRelease() }, modifier = Modifier.weight(1f).height(36.dp))
                         if (plugin.canOpenReadme) {
-                            SaltButton("README", onClick = { detailController?.triggerOpenReadme() }, modifier = Modifier.weight(1f))
+                            SaltButton("README", onClick = { detailController?.triggerOpenReadme() }, modifier = Modifier.weight(1f).height(36.dp))
                         } else if (plugin.canEditRepo) {
-                            SaltButton("设置仓库", onClick = { detailController?.triggerEditRepo() }, modifier = Modifier.weight(1f))
+                            SaltButton("设置仓库", onClick = { detailController?.triggerEditRepo() }, modifier = Modifier.weight(1f).height(36.dp))
                         } else {
-                            SaltButton("独立窗口", onClick = { onOpenDetailWindow(plugin.pluginId) }, modifier = Modifier.weight(1f))
+                            SaltButton("独立窗口", onClick = { onOpenDetailWindow(plugin.pluginId) }, modifier = Modifier.weight(1f).height(36.dp))
                         }
                     }
                     if (plugin.repoUrl.isNotBlank()) {
@@ -1031,33 +1047,69 @@ private fun MainInstalledSplitPane(
                         )
                     }
                     if (plugin.changelogMarkdown.isNotBlank()) {
-                        BasicText("更新日志 ${plugin.changelogVersion}", style = typo.bodyBold)
-                        val changelogDoc = remember(plugin.changelogMarkdown) {
-                            MarkdownDocument.parse(plugin.changelogMarkdown)
-                        }
-                        val changelogTypo = remember(typo) { typo.forMarkdownContent() }
-                        CompositionLocalProvider(LocalSaltTypography provides changelogTypo) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.surfaceAlt)
+                                .border(1.dp, colors.divider, RoundedCornerShape(14.dp))
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                val blocks = changelogDoc.blocks()
-                                if (blocks.isEmpty() || mediaByteCache == null) {
-                                    BasicText(
-                                        text = insertSoftBreaksForDisplay(plugin.changelogMarkdown),
-                                        style = changelogTypo.contentBody
-                                    )
-                                } else {
-                                    for (blk in blocks) {
-                                        MarkdownBlockItem(
-                                            block = blk,
-                                            repoHtmlUrl = plugin.repoUrl,
-                                            mediaByteCache = mediaByteCache,
-                                            onLinkClick = { url ->
-                                                if (MarkdownDocument.isSafeExternalUri(url)) DesktopUtil.open(url)
-                                            },
-                                            onImageClick = onImageClick
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    ChecklistVectorIcon(colors.accentBlue, size = 15.dp)
+                                    BasicText("更新日志 ${plugin.changelogVersion}", style = typo.bodyBold)
+                                }
+                                SaltButton("查看完整更新日志", onClick = { detailController?.triggerOpenChangelog() })
+                            }
+                            val changelogDoc = remember(plugin.changelogMarkdown) {
+                                MarkdownDocument.parse(plugin.changelogMarkdown)
+                            }
+                            val renderItems = remember(changelogDoc, plugin.repoUrl) {
+                                groupMarkdownBlocksForRender(changelogDoc.blocks(), plugin.repoUrl)
+                            }
+                            val changelogTypo = remember(typo) { typo.forMarkdownContent() }
+                            val openHref: (String) -> Unit = { href ->
+                                val resolved = MarkdownDocument.resolveLink(href, plugin.repoUrl)
+                                if (MarkdownDocument.isSafeExternalUri(resolved)) DesktopUtil.open(resolved)
+                            }
+                            CompositionLocalProvider(LocalSaltTypography provides changelogTypo) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (renderItems.isEmpty() || mediaByteCache == null) {
+                                        BasicText(
+                                            text = insertSoftBreaksForDisplay(plugin.changelogMarkdown),
+                                            style = changelogTypo.contentBody
                                         )
+                                    } else {
+                                        for (ri in renderItems) {
+                                            when (ri) {
+                                                is MarkdownRenderItem.BadgeRow -> BadgeRowView(
+                                                    badges = ri.badges,
+                                                    repoHtmlUrl = plugin.repoUrl,
+                                                    mediaByteCache = mediaByteCache,
+                                                    onLinkClick = openHref,
+                                                    onImageClick = onImageClick
+                                                )
+                                                is MarkdownRenderItem.Single -> MarkdownBlockItem(
+                                                    block = ri.block,
+                                                    repoHtmlUrl = plugin.repoUrl,
+                                                    mediaByteCache = mediaByteCache,
+                                                    onLinkClick = openHref,
+                                                    onImageClick = onImageClick
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1084,6 +1136,7 @@ private fun MainMarketPane(
 ) {
     val colors = LocalSaltColors.current
     val typo = LocalSaltTypography.current
+    SaltSortScrollResetEffect(marketState.sortMode, listState)
     var input by remember { mutableStateOf(marketState.query) }
     var lastHandledSearchRevision by remember { mutableStateOf(marketState.searchRevision) }
     val latestMarketState by rememberUpdatedState(marketState)
@@ -1402,6 +1455,11 @@ private fun MainMarketPane(
                     item = selectedItem,
                     mediaByteCache = mediaByteCache,
                     onPrimary = { marketController?.triggerPrimaryAction(selectedItem.itemKey) },
+                    onFetchReleases = {
+                        marketController?.fetchReleasesForItem(selectedItem.itemKey)
+                            ?: java.util.concurrent.CompletableFuture.completedFuture(emptyList())
+                    },
+                    onInstallRelease = { rel -> marketController?.triggerInstallRelease(selectedItem.itemKey, rel) },
                     onDetail = { marketController?.triggerOpenDetail(selectedItem.itemKey) },
                     onOpenFullReadme = { marketController?.triggerOpenReadme(selectedItem.itemKey) },
                     onImageClick = onImageClick
@@ -1416,6 +1474,8 @@ private fun MarketPreviewCard(
     item: MarketItemSnapshot,
     mediaByteCache: MediaByteCache?,
     onPrimary: () -> Unit,
+    onFetchReleases: () -> java.util.concurrent.CompletableFuture<List<dev.saltupdater.core.ReleaseInfo>>,
+    onInstallRelease: (dev.saltupdater.core.ReleaseInfo) -> Unit,
     onDetail: () -> Unit,
     onOpenFullReadme: () -> Unit,
     onImageClick: (String, String) -> Unit
@@ -1500,7 +1560,7 @@ private fun MarketPreviewCard(
                     ) {
                         BasicText(
                             text = shortName,
-                            style = typo.marketPreviewTitle,
+                            style = typo.detailTitle,
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
@@ -1536,30 +1596,50 @@ private fun MarketPreviewCard(
                 }
             }
 
-            // 1.8.1 Two Equal-Width Primary Action Buttons ("打开仓库" + Gradient Primary CTA)
+            // Two Equal-Width Primary Action Buttons aligned with Installed Detail primary buttons (46dp + primaryButton)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 SaltButton(
                     text = if (item.source == MarketItemSnapshot.Source.GITHUB) "打开仓库" else "打开网页",
                     onClick = {
                         if (item.url.isNotBlank()) DesktopUtil.open(item.url) else onDetail()
                     },
-                    modifier = Modifier.weight(1f).height(42.dp)
+                    modifier = Modifier.weight(1f).height(46.dp),
+                    textStyle = typo.primaryButton
                 )
                 val isInstalledNoUpdate = item.source == MarketItemSnapshot.Source.GITHUB && item.installed && !item.updateAvailable
                 val canAction = !item.downloading && !isInstalledNoUpdate
-                SaltButton(
-                    text = when {
-                        item.downloading -> "下载中 ${item.downloadPercent}%"
-                        item.source == MarketItemSnapshot.Source.STEAM -> "打开创意工坊"
-                        item.installed && item.updateAvailable -> "更新"
-                        item.installed -> "已安装"
-                        else -> "安装插件"
-                    },
-                    primary = canAction,
-                    enabled = canAction,
-                    onClick = onPrimary,
-                    modifier = Modifier.weight(1f).height(42.dp)
-                )
+                val primaryLabel = when {
+                    item.downloading -> "下载中 ${item.downloadPercent}%"
+                    item.source == MarketItemSnapshot.Source.STEAM -> "打开创意工坊"
+                    item.installed && item.updateAvailable -> "更新"
+                    item.installed -> "已安装"
+                    else -> "安装插件"
+                }
+                if (item.source == MarketItemSnapshot.Source.GITHUB) {
+                    SaltReleaseSplitButton(
+                        identityKey = "market:${item.itemKey}",
+                        text = primaryLabel,
+                        installedVersion = item.installedVersion,
+                        onPrimaryClick = onPrimary,
+                        fetchReleases = onFetchReleases,
+                        onSelectRelease = onInstallRelease,
+                        primary = canAction,
+                        primaryEnabled = canAction,
+                        menuEnabled = !item.downloading,
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        textStyle = typo.primaryButton,
+                        arrowWidth = 36.dp
+                    )
+                } else {
+                    SaltButton(
+                        text = primaryLabel,
+                        primary = canAction,
+                        enabled = canAction,
+                        onClick = onPrimary,
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        textStyle = typo.primaryButton
+                    )
+                }
             }
 
             // 1.8.1 Bordered "插件介绍" Card
@@ -2042,7 +2122,7 @@ private fun MainAvatar(url: String, initial: String, sizeDp: Int, mediaByteCache
     }
     DisposableEffect(url, mediaByteCache) {
         val sub = if (bmp == null && url.isNotBlank() && mediaByteCache != null) {
-            ComposeMediaLoader.loadAsync(url, mediaByteCache) { loaded, _ ->
+            ComposeMediaLoader.loadAsync(url, mediaByteCache, ComposeMediaLoader.MediaPriority.AVATAR) { loaded, _ ->
                 if (loaded != null) bmp = loaded
             }
         } else null

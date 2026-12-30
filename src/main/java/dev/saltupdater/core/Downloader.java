@@ -2,13 +2,16 @@ package dev.saltupdater.core;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URL;
@@ -32,6 +35,15 @@ public final class Downloader {
     private static final String USER_AGENT = "SaltPlayer-ModUpdater/1.0";
     private static final int CONNECT_TIMEOUT_MS = 20_000;
     private static final int READ_TIMEOUT_MS = 60_000;
+    public static final int MAX_TRANSIENT_RETRIES = 2;
+    private static final long[] RETRY_BACKOFF_MS = {400L, 900L};
+
+    /** Marker wrapper distinguishing local filesystem write errors from network I/O errors. */
+    private static final class LocalFileIoException extends IOException {
+        LocalFileIoException(IOException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
 
     public record Progress(long done, long total, double bytesPerSecond, long elapsedMillis) {
         public int percent() {
@@ -125,8 +137,54 @@ public final class Downloader {
                     "关闭占用该文件的程序，或删除 updates/downloads 下的 .part 文件。", failure);
         }
 
+        int maxAttempts = MAX_TRANSIENT_RETRIES + 1;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            cancel.throwIfCancelled();
+            long[] lastDataNanosRef = {System.nanoTime()};
+            try {
+                return downloadAttempt(asset, target, part, listener, cancel, lastDataNanosRef);
+            } catch (IOException failure) {
+                deleteQuietly(part);
+                long lastDataAgoMs = Math.max(0L, (System.nanoTime() - lastDataNanosRef[0]) / 1_000_000L);
+                if (cancel.isCancelled()) {
+                    throw UpdateError.of("DL-CANCELLED", "下载已取消", "可以重新点击下载。");
+                }
+                boolean retryable = isRetryableNetworkIo(failure);
+                if (retryable && attempt < maxAttempts) {
+                    long backoff = RETRY_BACKOFF_MS[Math.min(attempt - 1, RETRY_BACKOFF_MS.length - 1)];
+                    Log.warn("[DL] transient network error attempt=" + attempt + "/" + maxAttempts
+                            + " target=" + target.getFileName()
+                            + " exception=" + failure.getClass().getSimpleName()
+                            + " msg=" + safeMsg(failure)
+                            + " lastDataAgoMs=" + lastDataAgoMs
+                            + " -> clearing proxy cache & retrying in " + backoff + "ms");
+                    ProxySupport.clearCache();
+                    // Reset UI speed/progress cleanly for fresh retry attempt
+                    notify(listener, new Progress(0L, asset.size(), 0.0, 0L));
+                    sleepInterruptibly(backoff, cancel);
+                    continue;
+                }
+                Log.warn("[DL] download failed attempt=" + attempt + "/" + maxAttempts
+                        + " target=" + target.getFileName()
+                        + " retryable=" + retryable
+                        + " exception=" + failure.getClass().getSimpleName()
+                        + " msg=" + safeMsg(failure)
+                        + " lastDataAgoMs=" + lastDataAgoMs);
+                throw mapIo(failure);
+            } catch (UpdateError error) {
+                deleteQuietly(part);
+                throw error;
+            }
+        }
+        throw UpdateError.of("DL-RETRY", "下载重试次数已耗尽", "请检查网络连接后重试。");
+    }
+
+    private Path downloadAttempt(AssetInfo asset, Path target, Path part,
+                                 ProgressListener listener, CancelToken cancel,
+                                 long[] lastDataNanosRef) throws IOException, UpdateError {
         String current = asset.url();
         for (int redirect = 0; redirect < 8; redirect++) {
+            cancel.throwIfCancelled();
             HttpURLConnection connection = null;
             try {
                 connection = open(current);
@@ -155,36 +213,44 @@ public final class Downloader {
                 if (total <= 0 && asset.size() > 0) {
                     total = asset.size();
                 }
-                downloadStream(connection, part, total, listener, cancel);
-                long actualSize = Files.size(part);
+                downloadStream(connection, part, total, listener, cancel, lastDataNanosRef);
+                long actualSize;
+                try {
+                    actualSize = Files.size(part);
+                } catch (IOException fsErr) {
+                    throw new LocalFileIoException(fsErr);
+                }
                 if (asset.size() > 0 && actualSize != asset.size()) {
-                    Files.deleteIfExists(part);
+                    deleteQuietly(part);
                     throw UpdateError.of("DL-SIZE",
                             "下载文件大小不一致（期望 " + asset.size() + " 字节，实际 " + actualSize + " 字节）",
                             "可能是下载被中断或代理篡改，请重试。");
                 }
-                String sha256 = sha256(part);
+                String sha256;
+                try {
+                    sha256 = sha256(part);
+                } catch (IOException fsErr) {
+                    throw new LocalFileIoException(fsErr);
+                }
                 String expected = normalizeDigest(asset.digest());
                 if (!expected.isBlank() && !expected.equalsIgnoreCase(sha256)) {
-                    Files.deleteIfExists(part);
+                    deleteQuietly(part);
                     throw UpdateError.of("DL-HASH",
                             "下载文件校验失败（SHA-256 不匹配）",
                             "文件可能在传输中损坏，或 Release 资产被替换；请重试并核对发布页。\n期望: "
                                     + expected + "\n实际: " + sha256);
                 }
                 try {
-                    Files.move(part, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                } catch (IOException atomicFailure) {
-                    Files.move(part, target, StandardCopyOption.REPLACE_EXISTING);
+                    try {
+                        Files.move(part, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                    } catch (IOException atomicFailure) {
+                        Files.move(part, target, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } catch (IOException fsErr) {
+                    throw new LocalFileIoException(fsErr);
                 }
                 Log.info("下载完成: " + target + " (" + actualSize + " bytes, sha256=" + sha256 + ")");
                 return target;
-            } catch (UpdateError error) {
-                deleteQuietly(part);
-                throw error;
-            } catch (IOException failure) {
-                deleteQuietly(part);
-                throw mapIo(failure);
             } finally {
                 if (connection != null) {
                     connection.disconnect();
@@ -195,34 +261,106 @@ public final class Downloader {
     }
 
     private void downloadStream(HttpURLConnection connection, Path part, long total,
-                                ProgressListener listener, CancelToken cancel)
+                                ProgressListener listener, CancelToken cancel,
+                                long[] lastDataNanosRef)
             throws IOException, UpdateError {
         MessageDigest digest = sha256Digest();
         long started = System.nanoTime();
-        long lastCallback = 0;
-        long done = 0;
+        lastDataNanosRef[0] = started;
+        long lastCallback = 0L;
+        long done = 0L;
+        DownloadSpeedTracker speedTracker = new DownloadSpeedTracker(System::nanoTime);
+        speedTracker.recordBytes(0L, started);
+        OutputStream rawOut;
+        try {
+            rawOut = new BufferedOutputStream(Files.newOutputStream(part,
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING));
+        } catch (IOException fsErr) {
+            throw new LocalFileIoException(fsErr);
+        }
         try (InputStream input = new BufferedInputStream(connection.getInputStream());
-             OutputStream output = new BufferedOutputStream(Files.newOutputStream(part,
-                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING))) {
+             OutputStream output = rawOut) {
             byte[] buffer = new byte[64 * 1024];
             int count;
             while ((count = input.read(buffer)) >= 0) {
                 cancel.throwIfCancelled();
-                output.write(buffer, 0, count);
+                try {
+                    output.write(buffer, 0, count);
+                } catch (IOException fsErr) {
+                    throw new LocalFileIoException(fsErr);
+                }
                 digest.update(buffer, 0, count);
                 done += count;
                 long now = System.nanoTime();
+                lastDataNanosRef[0] = now;
+                double speed = speedTracker.recordBytes(done, now);
                 if (now - lastCallback >= 100_000_000L) {
                     lastCallback = now;
-                    double seconds = Math.max(0.001, (now - started) / 1e9);
-                    notify(listener, new Progress(done, total, done / seconds, (now - started) / 1_000_000));
+                    double reportedSpeed = speed >= 0.0 ? speed : 0.0;
+                    notify(listener, new Progress(done, total, reportedSpeed, (now - started) / 1_000_000L));
                 }
             }
-            output.flush();
+            try {
+                output.flush();
+            } catch (IOException fsErr) {
+                throw new LocalFileIoException(fsErr);
+            }
         }
-        long elapsed = (System.nanoTime() - started) / 1_000_000;
-        double seconds = Math.max(0.001, elapsed / 1000.0);
-        notify(listener, new Progress(done, total <= 0 ? done : total, done / seconds, elapsed));
+        if (total > 0L && done < total) {
+            throw new EOFException("下载连接提前结束（已接收 " + done + " / " + total + " 字节）");
+        }
+        long finished = System.nanoTime();
+        long elapsed = (finished - started) / 1_000_000L;
+        double finalSpeed = speedTracker.recordBytes(done, finished);
+        if (finalSpeed < 0.0 && done > 0L) {
+            double seconds = Math.max(0.001, (finished - started) / 1e9);
+            finalSpeed = done / seconds;
+        }
+        notify(listener, new Progress(done, total <= 0 ? done : total, Math.max(0.0, finalSpeed), elapsed));
+    }
+
+    static boolean isRetryableNetworkIo(IOException failure) {
+        if (failure == null || failure instanceof LocalFileIoException) {
+            return false;
+        }
+        return failure instanceof SocketException
+                || failure instanceof SocketTimeoutException
+                || failure instanceof EOFException
+                || failure instanceof ConnectException
+                || failure instanceof UnknownHostException
+                || failure instanceof SSLException
+                || failure instanceof InterruptedIOException
+                || isPrematureEofOrReset(failure);
+    }
+
+    private static boolean isPrematureEofOrReset(IOException failure) {
+        String msg = failure.getMessage();
+        if (msg == null) return false;
+        String lower = msg.toLowerCase(Locale.ROOT);
+        return lower.contains("premature eof")
+                || lower.contains("unexpected end of file")
+                || lower.contains("connection reset")
+                || lower.contains("broken pipe")
+                || lower.contains("forcibly closed");
+    }
+
+    private static void sleepInterruptibly(long millis, CancelToken cancel) throws UpdateError {
+        long deadline = System.nanoTime() + millis * 1_000_000L;
+        while (System.nanoTime() < deadline) {
+            cancel.throwIfCancelled();
+            long remainMs = Math.max(1L, Math.min(50L, (deadline - System.nanoTime()) / 1_000_000L));
+            try {
+                Thread.sleep(remainMs);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw UpdateError.of("DL-CANCELLED", "下载已取消", "可以重新点击下载。");
+            }
+        }
+        cancel.throwIfCancelled();
+    }
+
+    private static String safeMsg(Throwable t) {
+        return t == null || t.getMessage() == null ? "" : t.getMessage();
     }
 
     private void checkDiskSpace(Path target, long expectedSize) throws UpdateError {
@@ -285,6 +423,11 @@ public final class Downloader {
         String proxyHint = settings.proxy == null || settings.proxy.isBlank()
                 ? "检查网络；如果 GitHub 被屏蔽，可在设置里填写代理。"
                 : "检查代理 " + settings.proxy + " 是否可用。";
+        if (failure instanceof LocalFileIoException localErr) {
+            Throwable raw = localErr.getCause() != null ? localErr.getCause() : localErr;
+            return UpdateError.of("DL-IO", "写入下载文件失败: " + raw.getMessage(),
+                    "检查磁盘空间、文件权限，或关闭占用下载文件的程序。", raw);
+        }
         if (failure instanceof UnknownHostException) {
             return UpdateError.of("NET-DNS", "无法解析下载地址", proxyHint, failure);
         }
@@ -292,7 +435,14 @@ public final class Downloader {
             return UpdateError.of("NET-CONNECT", "无法连接下载服务器", proxyHint, failure);
         }
         if (failure instanceof SocketTimeoutException) {
-            return UpdateError.of("NET-TIMEOUT", "下载超时", proxyHint, failure);
+            return UpdateError.of("NET-TIMEOUT", "下载超时（网络或系统休眠中断）", proxyHint, failure);
+        }
+        if (failure instanceof SocketException || failure instanceof EOFException || isPrematureEofOrReset(failure)) {
+            return UpdateError.of("NET-RESET", "下载连接被中断（可能因系统休眠或网络波动）",
+                    "网络恢复后请重新点击下载；" + proxyHint, failure);
+        }
+        if (failure instanceof InterruptedIOException) {
+            return UpdateError.of("NET-INTERRUPTED", "下载连接被中断", proxyHint, failure);
         }
         if (failure instanceof SSLException) {
             return UpdateError.of("NET-TLS", "下载安全连接失败", "检查系统时间、代理 HTTPS 支持或证书替换软件。", failure);

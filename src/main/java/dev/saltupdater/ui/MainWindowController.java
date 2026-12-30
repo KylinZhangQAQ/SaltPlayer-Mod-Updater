@@ -83,6 +83,7 @@ public final class MainWindowController {
     private int totalInstalledCount = 0;
     private int updatableCount = 0;
     private int activeDownloadCount = 0;
+    private String activeDownloadSummary = "";
     private boolean batchRunning = false;
     private long activeBatchTaskId = 0L;
     private String activeBatchKind = "IDLE";
@@ -531,11 +532,40 @@ public final class MainWindowController {
         boolean changed;
         synchronized (stateLock) {
             this.activeDownloadCount = st.activeCount();
+            this.activeDownloadSummary = formatActiveDownloadSummary(st);
             next = buildStateLocked();
             changed = !next.sameVisualState(currentState);
             if (changed) currentState = next;
         }
         if (changed) publish(next);
+    }
+
+    private static String formatActiveDownloadSummary(DownloadManagerState st) {
+        if (st == null || st.tasks() == null || st.tasks().isEmpty()) {
+            return "";
+        }
+        java.util.List<DownloadTaskSnapshot> downloading = new java.util.ArrayList<>();
+        for (DownloadTaskSnapshot task : st.tasks()) {
+            if (task != null && task.status() == dev.saltupdater.core.ModRow.Status.DOWNLOADING && !task.cancelling()) {
+                downloading.add(task);
+            }
+        }
+        if (downloading.size() == 1) {
+            DownloadTaskSnapshot single = downloading.get(0);
+            StringBuilder sb = new StringBuilder("正在下载 ");
+            sb.append(single.displayName());
+            if (single.percent() >= 0) {
+                sb.append(" ").append(single.percent()).append("%");
+            }
+            String speed = single.speedText();
+            if (speed != null && !speed.isBlank()) {
+                sb.append(" · ").append(speed);
+            }
+            sb.append(" · 点击查看");
+            return sb.toString();
+        }
+        int active = st.activeCount();
+        return active > 0 ? "正在下载 " + active + " 个任务 · 点击查看" : "";
     }
 
     private void ensureChildSubscriptions() {
@@ -574,7 +604,7 @@ public final class MainWindowController {
     private MainWindowState buildStateLocked() {
         MainWindowSnapshot snap = new MainWindowSnapshot(
                 activePage, statusText, progressDetail,
-                totalInstalledCount, updatableCount, activeDownloadCount,
+                totalInstalledCount, updatableCount, activeDownloadCount, activeDownloadSummary,
                 batchRunning, darkMode, fontScale, openSubWindows
         );
         return new MainWindowState(

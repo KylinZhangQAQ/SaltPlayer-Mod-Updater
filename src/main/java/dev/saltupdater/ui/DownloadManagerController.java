@@ -1,5 +1,6 @@
 package dev.saltupdater.ui;
 
+import dev.saltupdater.core.DownloadSpeedTracker;
 import dev.saltupdater.core.ModRow;
 import dev.saltupdater.core.UiDispatcher;
 import dev.saltupdater.core.UpdateService;
@@ -18,6 +19,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 
 /**
  * UI-agnostic, thread-safe coordinator bridging mutable {@link ModRow} download
@@ -50,6 +52,17 @@ public final class DownloadManagerController {
         boolean removed;
         long removedGeneration = -1L;
         DownloadTaskSnapshot lastSnapshot;
+        final DownloadSpeedTracker speedTracker;
+        long lastTrackedDone = -1L;
+
+        TaskMeta(LongSupplier nanoClock) {
+            this.speedTracker = new DownloadSpeedTracker(nanoClock);
+        }
+
+        void resetSpeed() {
+            speedTracker.reset();
+            lastTrackedDone = -1L;
+        }
     }
 
     private final List<ModRow> sourceTasks;
@@ -58,6 +71,7 @@ public final class DownloadManagerController {
     private final Consumer<ModRow> cancelAction;
     private final UiDispatcher uiDispatcher;
     private final long progressThrottleMs;
+    private final LongSupplier nanoClock;
 
     private final Object stateLock = new Object();
     private final Map<String, TaskMeta> taskMeta = new HashMap<>();
@@ -96,12 +110,25 @@ public final class DownloadManagerController {
             Consumer<ModRow> cancelAction,
             UiDispatcher uiDispatcher,
             long progressThrottleMs) {
+        this(sourceTasks, sourceDetails, sourceStartedAt, cancelAction, uiDispatcher,
+                progressThrottleMs, System::nanoTime);
+    }
+
+    public DownloadManagerController(
+            List<ModRow> sourceTasks,
+            Map<ModRow, String> sourceDetails,
+            Map<String, Long> sourceStartedAt,
+            Consumer<ModRow> cancelAction,
+            UiDispatcher uiDispatcher,
+            long progressThrottleMs,
+            LongSupplier nanoClock) {
         this.sourceTasks = Objects.requireNonNull(sourceTasks, "sourceTasks");
         this.sourceDetails = Objects.requireNonNull(sourceDetails, "sourceDetails");
         this.sourceStartedAt = Objects.requireNonNull(sourceStartedAt, "sourceStartedAt");
         this.cancelAction = cancelAction != null ? cancelAction : r -> {};
         this.uiDispatcher = Objects.requireNonNull(uiDispatcher, "uiDispatcher");
         this.progressThrottleMs = Math.max(0L, progressThrottleMs);
+        this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
         refreshNow(true);
     }
 
@@ -163,26 +190,36 @@ public final class DownloadManagerController {
         if (taskId == null || taskId.isBlank()) {
             return;
         }
+        long nowNanos = nanoClock.getAsLong();
         synchronized (stateLock) {
-            TaskMeta meta = taskMeta.get(taskId);
-            if (meta != null && (meta.terminalLocked || meta.cancelling || meta.removed)) {
+            TaskMeta meta = taskMeta.computeIfAbsent(taskId, k -> new TaskMeta(nanoClock));
+            if (meta.terminalLocked || meta.cancelling || meta.removed) {
                 coalescedEvents.incrementAndGet();
                 return;
             }
             ModRow row = rowById.get(taskId);
+            if (row == null) {
+                row = findInSourceLocked(taskId);
+                if (row != null) {
+                    rowById.put(taskId, row);
+                }
+            }
             if (row != null) {
                 if (DownloadTaskSnapshot.isTerminalStatus(row.liveSnapshot().status())) {
-                    if (meta != null) {
-                        meta.terminalLocked = true;
-                    }
+                    meta.terminalLocked = true;
+                    meta.resetSpeed();
                     coalescedEvents.incrementAndGet();
                     return;
                 }
+                long safeDone = Math.max(0L, doneBytes);
+                double trackedSpeed = meta.speedTracker.recordBytes(safeDone, nowNanos);
+                meta.lastTrackedDone = safeDone;
+                double effectiveBps = trackedSpeed >= 0.0 ? trackedSpeed : Math.max(0.0, bytesPerSecond);
                 row.mutate(r -> {
                     r.percent = percent;
-                    r.done = doneBytes;
-                    r.total = totalBytes;
-                    r.bytesPerSecond = bytesPerSecond;
+                    r.done = safeDone;
+                    r.total = Math.max(0L, totalBytes);
+                    r.bytesPerSecond = effectiveBps;
                 });
                 if (detail != null && !detail.isBlank()) {
                     sourceDetails.put(row, detail);
@@ -212,17 +249,20 @@ public final class DownloadManagerController {
         String id = row.mod.id;
         long gen;
         synchronized (stateLock) {
-            TaskMeta meta = taskMeta.computeIfAbsent(id, k -> new TaskMeta());
+            TaskMeta meta = taskMeta.computeIfAbsent(id, k -> new TaskMeta(nanoClock));
             meta.generation++;
             meta.terminalLocked = false;
             meta.cancelling = false;
             meta.removed = false;
             meta.lastStatus = ModRow.Status.DOWNLOADING;
+            meta.resetSpeed();
             gen = meta.generation;
             row.mutate(r -> {
                 r.status = ModRow.Status.DOWNLOADING;
                 r.error = null;
                 r.percent = 0;
+                r.done = 0L;
+                r.bytesPerSecond = 0.0;
             });
             rowById.put(id, row);
             sourceStartedAt.put(id, System.currentTimeMillis());
@@ -252,11 +292,12 @@ public final class DownloadManagerController {
             if (row == null || row.status != ModRow.Status.DOWNLOADING) {
                 return false;
             }
-            TaskMeta meta = taskMeta.computeIfAbsent(taskId, k -> new TaskMeta());
+            TaskMeta meta = taskMeta.computeIfAbsent(taskId, k -> new TaskMeta(nanoClock));
             if (meta.cancelling || meta.terminalLocked) {
                 return false;
             }
             meta.cancelling = true;
+            meta.resetSpeed();
             target = row;
         }
         // Invoke external cancel outside stateLock to prevent lock inversion
@@ -283,10 +324,11 @@ public final class DownloadManagerController {
                 removedAny = sourceTasks.remove(row);
                 sourceDetails.remove(row);
             }
-            TaskMeta meta = taskMeta.computeIfAbsent(taskId, k -> new TaskMeta());
+            TaskMeta meta = taskMeta.computeIfAbsent(taskId, k -> new TaskMeta(nanoClock));
             meta.removed = true;
             meta.removedGeneration = meta.generation;
             meta.lastSnapshot = null;
+            meta.resetSpeed();
         }
         if (removedAny) {
             refreshNow(false);
@@ -376,31 +418,52 @@ public final class DownloadManagerController {
                 sourceStartedAt.getOrDefault(right.mod.id, 0L),
                 sourceStartedAt.getOrDefault(left.mod.id, 0L)));
 
+        long nowNanos = nanoClock.getAsLong();
         List<DownloadTaskSnapshot> snapshots = new ArrayList<>(ordered.size());
         for (ModRow row : ordered) {
             String id = row.mod.id;
-            TaskMeta meta = taskMeta.computeIfAbsent(id, k -> new TaskMeta());
-            ModRow.Status st = row.status != null ? row.status : ModRow.Status.UNKNOWN;
+            TaskMeta meta = taskMeta.computeIfAbsent(id, k -> new TaskMeta(nanoClock));
+            ModRow.StateSnapshot live = row.liveSnapshot();
+            ModRow.Status st = live.status() != null ? live.status() : ModRow.Status.UNKNOWN;
 
             // Detect genuine new download attempt after terminal state
             if (meta.terminalLocked && st == ModRow.Status.DOWNLOADING && meta.lastStatus != ModRow.Status.DOWNLOADING) {
                 // Only unlock if row was genuinely reset by service (error cleared & not cancelling)
-                if (row.error == null && !meta.cancelling) {
+                if (live.error() == null && !meta.cancelling) {
                     meta.generation++;
                     meta.terminalLocked = false;
                     meta.removed = false;
+                    meta.resetSpeed();
                 }
             }
             if (DownloadTaskSnapshot.isTerminalStatus(st)) {
                 meta.terminalLocked = true;
                 meta.cancelling = false;
+                meta.resetSpeed();
             }
             meta.lastStatus = st;
+
+            boolean useTracked = false;
+            double trackedSpeed = -1.0;
+            boolean speedReady = false;
+            if (st == ModRow.Status.DOWNLOADING && !meta.cancelling) {
+                long liveDone = Math.max(0L, live.done());
+                if (liveDone != meta.lastTrackedDone && (liveDone > 0L || meta.speedTracker.hasSamples())) {
+                    meta.speedTracker.recordBytes(liveDone, nowNanos);
+                    meta.lastTrackedDone = liveDone;
+                }
+                if (meta.speedTracker.hasSamples()) {
+                    useTracked = true;
+                    trackedSpeed = meta.speedTracker.currentBytesPerSecond(nowNanos);
+                    speedReady = trackedSpeed >= 0.0;
+                }
+            }
 
             long started = sourceStartedAt.getOrDefault(id, 0L);
             String detail = sourceDetails.get(row);
             DownloadTaskSnapshot candidate = DownloadTaskSnapshot.fromModRow(
-                    row, meta.generation, detail, started, meta.cancelling, now);
+                    row, meta.generation, detail, started, meta.cancelling, now,
+                    useTracked, trackedSpeed, speedReady);
 
             // Reuse previous immutable snapshot instance if visible fields are unchanged
             if (meta.lastSnapshot != null && candidate.sameContent(meta.lastSnapshot)) {

@@ -2,6 +2,7 @@ package dev.saltupdater.ui;
 
 import dev.saltupdater.core.GitHubRepoItem;
 import dev.saltupdater.core.ModRow;
+import dev.saltupdater.core.ReleaseInfo;
 import dev.saltupdater.core.SteamItem;
 import dev.saltupdater.core.UiDispatcher;
 
@@ -50,6 +51,14 @@ public final class MarketController {
         }
 
         default void onInstallGitHub(GitHubRepoItem item) {
+        }
+
+        default CompletableFuture<List<ReleaseInfo>> fetchReleases(GitHubRepoItem item) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+
+        default void onInstallGitHubRelease(GitHubRepoItem item, ReleaseInfo release) {
+            onInstallGitHub(item);
         }
 
         default void onOpenSteam(SteamItem item) {
@@ -419,6 +428,34 @@ public final class MarketController {
             actions.onInstallGitHub(gh);
         } else if (st != null) {
             actions.onOpenSteam(st);
+        }
+    }
+
+    /** Fetches historical GitHub Releases for a market item via Actions. */
+    public CompletableFuture<List<ReleaseInfo>> fetchReleasesForItem(String itemKey) {
+        GitHubRepoItem gh;
+        synchronized (stateLock) {
+            gh = githubByKey.get(itemKey);
+        }
+        if (gh == null) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+        CompletableFuture<List<ReleaseInfo>> future = actions.fetchReleases(gh);
+        return future != null ? future : CompletableFuture.completedFuture(List.of());
+    }
+
+    /** Triggers installation of a specific historical Release for a GitHub market item. */
+    public void triggerInstallRelease(String itemKey, ReleaseInfo release) {
+        if (release == null) {
+            triggerPrimaryAction(itemKey);
+            return;
+        }
+        GitHubRepoItem gh;
+        synchronized (stateLock) {
+            gh = githubByKey.get(itemKey);
+        }
+        if (gh != null) {
+            actions.onInstallGitHubRelease(gh, release);
         }
     }
 

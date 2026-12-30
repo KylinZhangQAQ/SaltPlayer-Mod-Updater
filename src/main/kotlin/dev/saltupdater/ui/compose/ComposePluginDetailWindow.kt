@@ -276,10 +276,14 @@ private fun PluginDetailScreen(
                     PluginActionsSection(
                         plugin = plugin,
                         actionInFlight = state.actionInFlight,
+                        downloading = (state.activeDownload != null && state.activeDownload.status() == ModRow.Status.DOWNLOADING)
+                            || plugin.status == ModRow.Status.DOWNLOADING,
                         onOpen = { controller.triggerOpenPlugin() },
                         onUninstall = { controller.triggerUninstall() },
                         onCheck = { controller.triggerCheck() },
                         onUpdate = { controller.triggerUpdate() },
+                        onFetchReleases = { controller.fetchReleasesForSelected() },
+                        onSelectRelease = { rel -> controller.triggerInstallRelease(rel) },
                         onRelease = { controller.triggerOpenRelease() },
                         onEditRepo = { controller.triggerEditRepo() },
                         onOpenReadme = { controller.triggerOpenReadme() }
@@ -298,6 +302,9 @@ private fun PluginDetailScreen(
                         markdown = plugin.changelogMarkdown,
                         repoUrl = plugin.repoUrl,
                         mediaByteCache = mediaByteCache,
+                        onOpenFullChangelog = if (plugin.changelogMarkdown.isNotBlank()) {
+                            { controller.triggerOpenChangelog() }
+                        } else null,
                         onImageClick = { url, alt -> lightboxImage = url to alt }
                     )
                 }
@@ -457,7 +464,7 @@ private fun PluginAvatarTile(
     // Cancel stale avatar callback immediately on plugin switch or window dispose
     DisposableEffect(avatarUrl, mediaByteCache) {
         val sub = if (bitmap == null && avatarUrl.isNotBlank() && mediaByteCache != null) {
-            ComposeMediaLoader.loadAsync(avatarUrl, mediaByteCache) { bmp, _ ->
+            ComposeMediaLoader.loadAsync(avatarUrl, mediaByteCache, ComposeMediaLoader.MediaPriority.AVATAR) { bmp, _ ->
                 if (bmp != null) {
                     bitmap = bmp
                 }
@@ -594,7 +601,7 @@ private fun PluginStatusBannerSection(
             Column(modifier = Modifier.weight(1f)) {
                 BasicText(
                     text = heading,
-                    style = typo.bodyBold.copy(fontSize = 15.sp, color = colors.text),
+                    style = typo.h4.copy(color = colors.text),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -647,10 +654,13 @@ private fun PluginStatusBannerSection(
 private fun PluginActionsSection(
     plugin: PluginDetailSnapshot,
     actionInFlight: Boolean,
+    downloading: Boolean,
     onOpen: () -> Unit,
     onUninstall: () -> Unit,
     onCheck: () -> Unit,
     onUpdate: () -> Unit,
+    onFetchReleases: () -> java.util.concurrent.CompletableFuture<List<dev.saltupdater.core.ReleaseInfo>>,
+    onSelectRelease: (dev.saltupdater.core.ReleaseInfo) -> Unit,
     onRelease: () -> Unit,
     onEditRepo: () -> Unit,
     onOpenReadme: () -> Unit
@@ -688,12 +698,18 @@ private fun PluginActionsSection(
                 onClick = onCheck,
                 modifier = Modifier.weight(1f).height(38.dp)
             )
-            SaltButton(
+            SaltReleaseSplitButton(
+                identityKey = "detail-win:${plugin.pluginId}",
                 text = plugin.updateButtonLabel.ifBlank { "更新" },
+                installedVersion = plugin.installedVersion,
+                onPrimaryClick = onUpdate,
+                fetchReleases = onFetchReleases,
+                onSelectRelease = onSelectRelease,
                 primary = true,
-                enabled = plugin.canUpdate && !actionInFlight,
-                onClick = onUpdate,
-                modifier = Modifier.weight(1f).height(38.dp)
+                primaryEnabled = plugin.canUpdate && !actionInFlight,
+                menuEnabled = plugin.repoUrl.isNotBlank() && !downloading && !actionInFlight,
+                modifier = Modifier.weight(1.25f).height(38.dp),
+                arrowWidth = 30.dp
             )
             SaltButton(
                 text = "发布页",
@@ -842,6 +858,7 @@ private fun PluginChangelogSection(
     markdown: String,
     repoUrl: String = "",
     mediaByteCache: MediaByteCache? = null,
+    onOpenFullChangelog: (() -> Unit)? = null,
     onImageClick: ((String, String) -> Unit)? = null
 ) {
     val colors = LocalSaltColors.current
@@ -860,7 +877,7 @@ private fun PluginChangelogSection(
         ) {
             BasicText(
                 text = "更新日志",
-                style = typo.bodyBold.copy(fontSize = 15.sp, color = colors.text)
+                style = typo.h4.copy(color = colors.text)
             )
             Spacer(Modifier.width(8.dp))
             BasicText(
@@ -868,6 +885,13 @@ private fun PluginChangelogSection(
                 style = typo.meta.copy(color = colors.textFaint),
                 modifier = Modifier.weight(1f)
             )
+            if (onOpenFullChangelog != null && markdown.isNotBlank()) {
+                SaltButton(
+                    text = "查看完整更新日志",
+                    onClick = onOpenFullChangelog
+                )
+                Spacer(Modifier.width(10.dp))
+            }
             BasicText(
                 text = if (expanded) "收起 ▴" else "展开 ▾",
                 style = typo.meta.copy(color = colors.muted)

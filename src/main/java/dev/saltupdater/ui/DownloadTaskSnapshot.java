@@ -1,5 +1,6 @@
 package dev.saltupdater.ui;
 
+import dev.saltupdater.core.DownloadSpeedTracker;
 import dev.saltupdater.core.ModRow;
 import dev.saltupdater.core.UpdateError;
 
@@ -50,6 +51,21 @@ public record DownloadTaskSnapshot(
     }
 
     /**
+     * Human-readable per-task speed string while actively downloading
+     * (e.g. "2.3 MB/s", "0 B/s", or "计算中..."). Always empty when not
+     * actively downloading or when cancelling.
+     */
+    public String speedText() {
+        if (status != ModRow.Status.DOWNLOADING || cancelling) {
+            return "";
+        }
+        if (bytesPerSecond < 0.0) {
+            return doneBytes > 0L || totalBytes > 0L ? "计算中..." : "";
+        }
+        return DownloadSpeedTracker.formatSpeed(bytesPerSecond);
+    }
+
+    /**
      * Checks whether a status represents a terminal outcome for a download
      * attempt (late progress callbacks cannot regress from these states).
      */
@@ -75,6 +91,20 @@ public record DownloadTaskSnapshot(
             long startedAt,
             boolean cancelling,
             long nowMillis) {
+        return fromModRow(row, generation, detailOverride, startedAt, cancelling, nowMillis,
+                false, -1.0, false);
+    }
+
+    public static DownloadTaskSnapshot fromModRow(
+            ModRow row,
+            long generation,
+            String detailOverride,
+            long startedAt,
+            boolean cancelling,
+            long nowMillis,
+            boolean useTrackedSpeed,
+            double trackedBytesPerSecond,
+            boolean speedReady) {
         if (row == null) {
             return new DownloadTaskSnapshot(
                     "unknown", generation, "未知插件", "", ModRow.Status.UNKNOWN,
@@ -101,12 +131,43 @@ public record DownloadTaskSnapshot(
             pct = -1;
         }
         boolean indet = (st == ModRow.Status.DOWNLOADING && pct < 0);
+        long safeDone = Math.max(0L, snap.done());
+        long safeTotal = Math.max(0L, snap.total());
+
+        double effectiveSpeed;
+        boolean effectiveSpeedReady;
+        if (st != ModRow.Status.DOWNLOADING || cancelling) {
+            effectiveSpeed = 0.0;
+            effectiveSpeedReady = false;
+        } else if (useTrackedSpeed) {
+            effectiveSpeed = trackedBytesPerSecond;
+            effectiveSpeedReady = speedReady && trackedBytesPerSecond >= 0.0;
+        } else if (snap.bytesPerSecond() > 0.0) {
+            effectiveSpeed = snap.bytesPerSecond();
+            effectiveSpeedReady = true;
+        } else {
+            effectiveSpeed = -1.0;
+            effectiveSpeedReady = false;
+        }
 
         String meta;
         if (cancelling && st == ModRow.Status.DOWNLOADING) {
             meta = "正在取消...";
-        } else if (detailOverride != null && !detailOverride.isBlank() && st == ModRow.Status.DOWNLOADING) {
-            meta = detailOverride;
+        } else if (st == ModRow.Status.DOWNLOADING) {
+            boolean isQueueOrPrep = safeDone == 0L && detailOverride != null
+                    && (detailOverride.contains("排队") || detailOverride.contains("准备"));
+            if (isQueueOrPrep) {
+                meta = detailOverride;
+            } else if (safeDone > 0L || safeTotal > 0L || effectiveSpeedReady) {
+                meta = DownloadSpeedTracker.formatProgressDetail(
+                        safeDone, safeTotal, effectiveSpeed, effectiveSpeedReady);
+            } else if (detailOverride != null && !detailOverride.isBlank()) {
+                meta = detailOverride;
+            } else if (snap.message() != null && !snap.message().isBlank()) {
+                meta = snap.message();
+            } else {
+                meta = "正在连接...";
+            }
         } else if (snap.message() != null && !snap.message().isBlank()) {
             meta = snap.message();
         } else if (detailOverride != null && !detailOverride.isBlank()) {
@@ -128,9 +189,9 @@ public record DownloadTaskSnapshot(
                 st.label,
                 pct,
                 indet,
-                Math.max(0L, snap.done()),
-                Math.max(0L, snap.total()),
-                Math.max(0.0, snap.bytesPerSecond()),
+                safeDone,
+                safeTotal,
+                effectiveSpeed,
                 meta,
                 errText,
                 canCancel,

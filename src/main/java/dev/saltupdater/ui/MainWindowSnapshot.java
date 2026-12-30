@@ -28,6 +28,7 @@ public final class MainWindowSnapshot {
     public final int totalInstalledCount;
     public final int updatableCount;
     public final int activeDownloadCount;
+    public final String activeDownloadSummary;
     public final boolean batchRunning;
     public final boolean darkMode;
     public final int fontScale;
@@ -44,12 +45,29 @@ public final class MainWindowSnapshot {
             boolean darkMode,
             int fontScale,
             Set<String> openSubWindows) {
+        this(activePage, statusText, progressDetail, totalInstalledCount, updatableCount,
+                activeDownloadCount, "", batchRunning, darkMode, fontScale, openSubWindows);
+    }
+
+    public MainWindowSnapshot(
+            Page activePage,
+            String statusText,
+            String progressDetail,
+            int totalInstalledCount,
+            int updatableCount,
+            int activeDownloadCount,
+            String activeDownloadSummary,
+            boolean batchRunning,
+            boolean darkMode,
+            int fontScale,
+            Set<String> openSubWindows) {
         this.activePage = activePage != null ? activePage : Page.INSTALLED;
         this.statusText = statusText == null ? "" : statusText;
         this.progressDetail = progressDetail == null ? "" : progressDetail;
         this.totalInstalledCount = Math.max(0, totalInstalledCount);
         this.updatableCount = Math.max(0, updatableCount);
         this.activeDownloadCount = Math.max(0, activeDownloadCount);
+        this.activeDownloadSummary = activeDownloadSummary == null ? "" : activeDownloadSummary;
         this.batchRunning = batchRunning;
         this.darkMode = darkMode;
         this.fontScale = Math.max(85, Math.min(125, fontScale));
@@ -73,6 +91,7 @@ public final class MainWindowSnapshot {
                 && totalInstalledCount == other.totalInstalledCount
                 && updatableCount == other.updatableCount
                 && activeDownloadCount == other.activeDownloadCount
+                && Objects.equals(activeDownloadSummary, other.activeDownloadSummary)
                 && batchRunning == other.batchRunning
                 && darkMode == other.darkMode
                 && fontScale == other.fontScale
