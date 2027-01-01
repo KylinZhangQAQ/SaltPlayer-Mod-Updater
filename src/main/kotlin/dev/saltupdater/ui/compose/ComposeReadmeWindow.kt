@@ -256,6 +256,15 @@ object ComposeReadmeWindow {
             controller.setInitialDocument(MarkdownDocument.parse(emptyFallbackText), repoHtmlUrl, initialWebUrl)
         }
 
+        val tokenManager = dev.saltupdater.MainPlugin.get()?.coordinator()?.tokenStateManager()
+        val recoveryListener: Consumer<Long>? = if (loadRemoteIfNull && tokenManager != null) {
+            val l = Consumer<Long> { _ -> controller.reloadIfError() }
+            tokenManager.addRecoveryListener(l)
+            l
+        } else {
+            null
+        }
+
         val themeState = themeStateOverride ?: ComposeThemeState.shared(theme)
 
         return ComposeWindowFactory.createOrFocus(
@@ -267,7 +276,12 @@ object ComposeReadmeWindow {
             height = DEFAULT_HEIGHT,
             minWidth = 760,
             minHeight = 520,
-            onDispose = Runnable { controller.dispose() }
+            onDispose = Runnable {
+                if (tokenManager != null && recoveryListener != null) {
+                    tokenManager.removeRecoveryListener(recoveryListener)
+                }
+                controller.dispose()
+            }
         ) { handle ->
             SaltComposeTheme(themeState) {
                 ReadmeReaderScreen(
@@ -423,6 +437,13 @@ private fun ReadmeReaderScreen(
             val targetIdx = headingIndexMap[slug] ?: headingIndexMap[href.substring(1)]
             if (targetIdx != null) {
                 uiScope.launch { listState.animateScrollToItem(targetIdx) }
+            }
+            return
+        }
+        if (MarkdownDocument.clickKindForLink(href) == MarkdownDocument.ClickKind.IMAGE) {
+            val resolvedImage = MarkdownDocument.resolveImage(href, repoHtmlUrl)
+            if (resolvedImage.isNotBlank()) {
+                lightboxImage = resolvedImage to markdownImageLinkAlt(href)
             }
             return
         }
@@ -746,7 +767,6 @@ private fun MarkdownScrollBody(
                             badges = item.badges,
                             repoHtmlUrl = repoHtmlUrl,
                             mediaByteCache = mediaByteCache,
-                            onLinkClick = onLinkClick,
                             onImageClick = onImageClick
                         )
                         is MarkdownRenderItem.Single -> MarkdownBlockItem(

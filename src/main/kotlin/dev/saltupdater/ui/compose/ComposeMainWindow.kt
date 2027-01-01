@@ -17,6 +17,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.zIndex
+import dev.saltupdater.core.PendingRestartStore
 import dev.saltupdater.core.WindowBoundsStore
 import java.awt.Frame
 import java.awt.event.WindowStateListener
@@ -101,14 +102,12 @@ import dev.saltupdater.ui.MarketItemSnapshot
 import dev.saltupdater.ui.MarketState
 import dev.saltupdater.ui.PluginDetailController
 import dev.saltupdater.ui.PluginDetailState
+import dev.saltupdater.ui.ReadmePreviewCache
 import dev.saltupdater.ui.Theme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.awt.Cursor
-import java.util.concurrent.ConcurrentHashMap
 import java.util.function.Consumer
-
-private val MarketReadmeCache = ConcurrentHashMap<String, MarkdownDocument>()
 
 private val MainHandCursor = PointerIcon(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR))
 
@@ -290,6 +289,45 @@ private fun MainWindowScreen(
             marketCount = marketState.items.size,
             onNavigate = { page -> controller.navigate(page) }
         )
+
+        // Unified Pending-Restart Banner (shown only when DIRECT installs are waiting for host restart)
+        if (snap.pendingRestarts.isNotEmpty()) {
+            PendingRestartBanner(
+                entries = snap.pendingRestarts,
+                onRestartNow = { controller.triggerRestartHostNow() }
+            )
+        }
+
+        // Deduplicated GitHub Token Expired Banner (shown at most once per token generation)
+        val tokenManager = remember { dev.saltupdater.MainPlugin.get()?.coordinator()?.tokenStateManager() }
+        var tokenSnap by remember(tokenManager) { mutableStateOf(tokenManager?.snapshot()) }
+        DisposableEffect(tokenManager) {
+            if (tokenManager != null) {
+                val listener = java.util.function.Consumer<dev.saltupdater.core.GitHubTokenStateManager.Snapshot> { next ->
+                    SwingUtilities.invokeLater {
+                        if (!handle.isDisposed()) tokenSnap = next
+                    }
+                }
+                tokenManager.addStatusListener(listener)
+                tokenSnap = tokenManager.snapshot()
+                onDispose { tokenManager.removeStatusListener(listener) }
+            } else {
+                onDispose { }
+            }
+        }
+        if (tokenSnap?.expiredPromptPending() == true) {
+            GitHubTokenExpiredBanner(
+                onReconfigure = {
+                    val coord = dev.saltupdater.MainPlugin.get()?.coordinator()
+                    if (coord != null) coord.openTokenGuideWindow() else controller.triggerOpenSettings()
+                },
+                onOpenGuide = {
+                    val coord = dev.saltupdater.MainPlugin.get()?.coordinator()
+                    if (coord != null) coord.openTokenGuideWindow() else controller.triggerOpenSettings()
+                },
+                onDismiss = { tokenManager?.dismissExpiredPrompt() }
+            )
+        }
 
         // Main Content Area (1.8.1: clean bottom margin, no permanent bottom status bar)
         Box(
@@ -1078,8 +1116,15 @@ private fun MainInstalledSplitPane(
                             }
                             val changelogTypo = remember(typo) { typo.forMarkdownContent() }
                             val openHref: (String) -> Unit = { href ->
-                                val resolved = MarkdownDocument.resolveLink(href, plugin.repoUrl)
-                                if (MarkdownDocument.isSafeExternalUri(resolved)) DesktopUtil.open(resolved)
+                                if (MarkdownDocument.clickKindForLink(href) == MarkdownDocument.ClickKind.IMAGE) {
+                                    val resolvedImage = MarkdownDocument.resolveImage(href, plugin.repoUrl)
+                                    if (resolvedImage.isNotBlank()) {
+                                        onImageClick(resolvedImage, markdownImageLinkAlt(href))
+                                    }
+                                } else {
+                                    val resolved = MarkdownDocument.resolveLink(href, plugin.repoUrl)
+                                    if (MarkdownDocument.isSafeExternalUri(resolved)) DesktopUtil.open(resolved)
+                                }
                             }
                             CompositionLocalProvider(LocalSaltTypography provides changelogTypo) {
                                 Column(
@@ -1098,7 +1143,6 @@ private fun MainInstalledSplitPane(
                                                     badges = ri.badges,
                                                     repoHtmlUrl = plugin.repoUrl,
                                                     mediaByteCache = mediaByteCache,
-                                                    onLinkClick = openHref,
                                                     onImageClick = onImageClick
                                                 )
                                                 is MarkdownRenderItem.Single -> MarkdownBlockItem(
@@ -1455,6 +1499,8 @@ private fun MainMarketPane(
                     item = selectedItem,
                     mediaByteCache = mediaByteCache,
                     onPrimary = { marketController?.triggerPrimaryAction(selectedItem.itemKey) },
+                    onInstallGitHub = { marketController?.triggerInstallFromGitHub(selectedItem.itemKey) },
+                    onOpenSteam = { marketController?.triggerOpenSteam(selectedItem.itemKey) },
                     onFetchReleases = {
                         marketController?.fetchReleasesForItem(selectedItem.itemKey)
                             ?: java.util.concurrent.CompletableFuture.completedFuture(emptyList())
@@ -1474,6 +1520,8 @@ private fun MarketPreviewCard(
     item: MarketItemSnapshot,
     mediaByteCache: MediaByteCache?,
     onPrimary: () -> Unit,
+    onInstallGitHub: () -> Unit,
+    onOpenSteam: () -> Unit,
     onFetchReleases: () -> java.util.concurrent.CompletableFuture<List<dev.saltupdater.core.ReleaseInfo>>,
     onInstallRelease: (dev.saltupdater.core.ReleaseInfo) -> Unit,
     onDetail: () -> Unit,
@@ -1484,55 +1532,84 @@ private fun MarketPreviewCard(
     val typo = LocalSaltTypography.current
     val previewScrollKey = ContentScrollIdentity.marketPreviewKey(item.itemKey, item.repoSlug)
     val scroll = remember(previewScrollKey) { ScrollState(0) }
+    val displayDescription = remember(item.detailDescription) {
+        insertSoftBreaksForDisplay(item.detailDescription)
+    }
+    val readmeRepoUrl = item.readmeRepoHtmlUrl()
 
-    var previewDoc by remember(item.itemKey) {
+    var readmeCacheGeneration by remember { mutableStateOf(ReadmePreviewCache.generation()) }
+    DisposableEffect(Unit) {
+        val cacheListener = java.util.function.Consumer<Long> { nextGeneration ->
+            SwingUtilities.invokeLater { readmeCacheGeneration = nextGeneration }
+        }
+        ReadmePreviewCache.addListener(cacheListener)
+        onDispose { ReadmePreviewCache.removeListener(cacheListener) }
+    }
+
+    var previewDoc by remember(item.itemKey, readmeCacheGeneration) {
         mutableStateOf<MarkdownDocument?>(
-            if (item.repoSlug.isNotBlank()) MarketReadmeCache[item.repoSlug.lowercase()] else null
+            if (item.repoSlug.isNotBlank()) ReadmePreviewCache.get(item.repoSlug.lowercase()) else null
         )
     }
     var previewLoading by remember(item.itemKey) { mutableStateOf(false) }
     var previewError by remember(item.itemKey) { mutableStateOf("") }
     var reloadNonce by remember(item.itemKey) { mutableStateOf(0) }
 
-    LaunchedEffect(item.itemKey, item.repoSlug, reloadNonce) {
-        if (item.source != MarketItemSnapshot.Source.GITHUB || item.repoSlug.isBlank()) {
+    // Auto-recover failed inline README preview once user saves a new GitHub Token
+    val tokenManager = remember { dev.saltupdater.MainPlugin.get()?.coordinator()?.tokenStateManager() }
+    DisposableEffect(tokenManager, item.itemKey) {
+        if (tokenManager != null) {
+            val recoveryListener = java.util.function.Consumer<Long> { _ ->
+                SwingUtilities.invokeLater {
+                    if (previewError.isNotBlank() && previewDoc == null) {
+                        reloadNonce += 1
+                    }
+                }
+            }
+            tokenManager.addRecoveryListener(recoveryListener)
+            onDispose { tokenManager.removeRecoveryListener(recoveryListener) }
+        } else {
+            onDispose { }
+        }
+    }
+
+    LaunchedEffect(item.itemKey, item.repoSlug, reloadNonce, readmeCacheGeneration) {
+        if (!item.canInstallFromGitHub() || item.repoSlug.isBlank()) {
             previewLoading = false
             previewError = ""
             return@LaunchedEffect
         }
         val cacheKey = item.repoSlug.lowercase()
-        val cached = MarketReadmeCache[cacheKey]
+        val fetchGeneration = readmeCacheGeneration
+        val cached = ReadmePreviewCache.get(cacheKey)
         if (cached != null) {
             previewDoc = cached
             previewLoading = false
             previewError = ""
             return@LaunchedEffect
         }
+        // Leave the old README composition before refetching so nested images
+        // also restart from the freshly cleared image caches.
+        previewDoc = null
         previewLoading = true
         previewError = ""
         val fetched = withContext(Dispatchers.IO) {
-            val repo = HttpReadmeRepository(dev.saltupdater.MainPlugin.get()?.settings())
+            val coord = dev.saltupdater.MainPlugin.get()?.coordinator()
+            val repo = coord?.readmeRepository()
+                ?: HttpReadmeRepository(dev.saltupdater.MainPlugin.get()?.settings(), tokenManager)
             val slug = item.repoSlug.trim()
-            val candidates = listOf(
-                "https://raw.githubusercontent.com/$slug/HEAD/README.md",
-                "https://raw.githubusercontent.com/$slug/main/README.md",
-                "https://raw.githubusercontent.com/$slug/master/README.md",
-                "https://raw.githubusercontent.com/$slug/HEAD/readme.md"
-            )
-            var lastErr = "未找到 README.md"
-            for (url in candidates) {
-                val res = repo.fetchRawMarkdown(url)
-                if (res != null && res.isSuccess) {
-                    val doc = MarkdownDocument.parse(res.rawMarkdown())
-                    MarketReadmeCache[cacheKey] = doc
-                    return@withContext Pair<MarkdownDocument?, String>(doc, "")
-                }
-                if (res != null && res.errorMessage().isNotBlank()) {
-                    lastErr = res.errorMessage()
-                }
-                if (res != null && res.outcome() == ReadmeRepository.Outcome.NETWORK_ERROR) break
+            val res = repo.fetchRepoReadme(slug, "market-preview")
+            if (res != null && res.isSuccess) {
+                val doc = MarkdownDocument.parse(res.rawMarkdown())
+                val stored = ReadmePreviewCache.putIfGeneration(cacheKey, doc, fetchGeneration)
+                Pair<MarkdownDocument?, String>(if (stored) doc else null, "")
+            } else {
+                val errMsg = if (res != null && res.errorMessage().isNotBlank()) res.errorMessage() else "未找到 README.md"
+                Pair<MarkdownDocument?, String>(null, errMsg)
             }
-            Pair<MarkdownDocument?, String>(null, lastErr)
+        }
+        if (fetchGeneration != ReadmePreviewCache.generation()) {
+            return@LaunchedEffect
         }
         previewDoc = fetched.first
         previewError = fetched.second
@@ -1599,28 +1676,42 @@ private fun MarketPreviewCard(
             // Two Equal-Width Primary Action Buttons aligned with Installed Detail primary buttons (46dp + primaryButton)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 SaltButton(
-                    text = if (item.source == MarketItemSnapshot.Source.GITHUB) "打开仓库" else "打开网页",
+                    text = when {
+                        item.source == MarketItemSnapshot.Source.GITHUB -> "打开仓库"
+                        item.hasLinkedGitHub() -> "打开创意工坊"
+                        else -> "打开网页"
+                    },
                     onClick = {
-                        if (item.url.isNotBlank()) DesktopUtil.open(item.url) else onDetail()
+                        if (item.source == MarketItemSnapshot.Source.STEAM) {
+                            onOpenSteam()
+                        } else if (item.url.isNotBlank()) {
+                            DesktopUtil.open(item.url)
+                        } else {
+                            onDetail()
+                        }
                     },
                     modifier = Modifier.weight(1f).height(46.dp),
                     textStyle = typo.primaryButton
                 )
-                val isInstalledNoUpdate = item.source == MarketItemSnapshot.Source.GITHUB && item.installed && !item.updateAvailable
+                val isGitHubInstallable = item.canInstallFromGitHub()
+                val isInstalledNoUpdate = isGitHubInstallable && item.installed && !item.updateAvailable
                 val canAction = !item.downloading && !isInstalledNoUpdate
                 val primaryLabel = when {
                     item.downloading -> "下载中 ${item.downloadPercent}%"
-                    item.source == MarketItemSnapshot.Source.STEAM -> "打开创意工坊"
+                    !isGitHubInstallable -> "打开创意工坊"
+                    item.installStatus == MarketItemSnapshot.InstallStatus.FAILED -> "重试安装"
                     item.installed && item.updateAvailable -> "更新"
-                    item.installed -> "已安装"
+                    item.installStatus == MarketItemSnapshot.InstallStatus.INSTALLED_DISABLED -> "已安装 · 未启用"
+                    item.installed -> "已安装 · 已启用"
+                    item.hasLinkedGitHub() -> "从 GitHub 安装"
                     else -> "安装插件"
                 }
-                if (item.source == MarketItemSnapshot.Source.GITHUB) {
+                if (isGitHubInstallable) {
                     SaltReleaseSplitButton(
                         identityKey = "market:${item.itemKey}",
                         text = primaryLabel,
                         installedVersion = item.installedVersion,
-                        onPrimaryClick = onPrimary,
+                        onPrimaryClick = if (item.hasLinkedGitHub()) onInstallGitHub else onPrimary,
                         fetchReleases = onFetchReleases,
                         onSelectRelease = onInstallRelease,
                         primary = canAction,
@@ -1656,24 +1747,27 @@ private fun MarketPreviewCard(
                     CubeVectorIcon(colors.accentBlue, size = 15.dp)
                     BasicText("插件介绍", style = typo.meta.copy(color = colors.muted, fontWeight = FontWeight.SemiBold))
                 }
-                if (item.description.isNotBlank()) {
+                if (item.detailDescription.isNotBlank()) {
                     BasicText(
-                        text = insertSoftBreaksForDisplay(item.description),
+                        text = displayDescription,
                         style = typo.contentBody.copy(fontWeight = FontWeight.Medium, color = colors.text)
                     )
                 }
                 BasicText(
-                    text = if (item.source == MarketItemSnapshot.Source.GITHUB) {
-                        "来源：GitHub Release 中的 .spmod。安装前会校验插件 ID、版本和包结构。"
-                    } else {
-                        "来源：Steam 创意工坊。可在 Steam 客户端订阅或前往工坊页面查看详情。"
+                    text = when {
+                        item.source == MarketItemSnapshot.Source.GITHUB ->
+                            "来源：GitHub Release 中的 .spmod。安装前会校验插件 ID、版本和包结构。"
+                        item.hasLinkedGitHub() ->
+                            "来源：Steam 创意工坊 · 已识别关联 GitHub 仓库（${item.repoSlug}），可直接从 GitHub Release 安装或前往创意工坊查看。"
+                        else ->
+                            "来源：Steam 创意工坊。可在 Steam 客户端订阅或前往工坊页面查看详情。"
                     },
                     style = typo.meta.copy(color = colors.textFaint)
                 )
             }
 
             // 1.8.1 Bordered "README" Card with "查看完整 README" Pill Button
-            if (item.source == MarketItemSnapshot.Source.GITHUB) {
+            if (item.canInstallFromGitHub()) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1695,13 +1789,20 @@ private fun MarketPreviewCard(
                             BasicText("正在从 GitHub 加载 README 预览…", style = typo.meta.copy(color = colors.muted))
                         }
                         previewDoc != null -> {
-                            val renderItems = groupMarkdownBlocksForRender(previewDoc!!.blocks(), item.url)
+                            val renderItems = groupMarkdownBlocksForRender(previewDoc!!.blocks(), readmeRepoUrl)
                             val limit = minOf(renderItems.size, 24)
                             val cache = mediaByteCache ?: MediaByteCache(dev.saltupdater.core.HttpMediaRepository(dev.saltupdater.MainPlugin.get()?.settings()))
                             val openHref: (String) -> Unit = { href ->
-                                val resolved = MarkdownDocument.resolveLink(href, item.url)
-                                if (MarkdownDocument.isSafeExternalUri(resolved)) {
-                                    DesktopUtil.open(resolved)
+                                if (MarkdownDocument.clickKindForLink(href) == MarkdownDocument.ClickKind.IMAGE) {
+                                    val resolvedImage = MarkdownDocument.resolveImage(href, readmeRepoUrl)
+                                    if (resolvedImage.isNotBlank()) {
+                                        onImageClick(resolvedImage, markdownImageLinkAlt(href))
+                                    }
+                                } else {
+                                    val resolved = MarkdownDocument.resolveLink(href, readmeRepoUrl)
+                                    if (MarkdownDocument.isSafeExternalUri(resolved)) {
+                                        DesktopUtil.open(resolved)
+                                    }
                                 }
                             }
                             val markdownTypo = remember(typo) { typo.forMarkdownContent() }
@@ -1714,14 +1815,13 @@ private fun MarketPreviewCard(
                                         when (val ri = renderItems[i]) {
                                             is MarkdownRenderItem.BadgeRow -> BadgeRowView(
                                                 badges = ri.badges,
-                                                repoHtmlUrl = item.url,
+                                                repoHtmlUrl = readmeRepoUrl,
                                                 mediaByteCache = cache,
-                                                onLinkClick = openHref,
                                                 onImageClick = onImageClick
                                             )
                                             is MarkdownRenderItem.Single -> MarkdownBlockItem(
                                                 block = ri.block,
-                                                repoHtmlUrl = item.url,
+                                                repoHtmlUrl = readmeRepoUrl,
                                                 mediaByteCache = cache,
                                                 onLinkClick = openHref,
                                                 onImageClick = onImageClick
@@ -1993,7 +2093,22 @@ private fun MainMarketRow(
                 resetKey = "mkt-title:${item.itemKey}",
                 modifier = Modifier.weight(1f, fill = false)
             )
-            if (item.installed) SaltBadgeChip("已安装 v${item.installedVersion}")
+            when (item.installStatus) {
+                MarketItemSnapshot.InstallStatus.INSTALLED_STARTED -> {
+                    val verSuffix = if (item.installedVersion.isNotBlank()) " v${item.installedVersion}" else ""
+                    SaltBadgeChip("已安装 · 已启用$verSuffix")
+                }
+                MarketItemSnapshot.InstallStatus.INSTALLED_DISABLED -> {
+                    val verSuffix = if (item.installedVersion.isNotBlank()) " v${item.installedVersion}" else ""
+                    SaltBadgeChip("已安装 · 未启用$verSuffix")
+                }
+                MarketItemSnapshot.InstallStatus.FAILED -> {
+                    SaltBadgeChip("安装失败")
+                }
+                MarketItemSnapshot.InstallStatus.NOT_INSTALLED -> {
+                    // Not installed
+                }
+            }
             if (item.downloading) SaltBadgeChip("下载中 ${item.downloadPercent}%")
         },
         rightBadge = {
@@ -2145,6 +2260,215 @@ private fun MainAvatar(url: String, initial: String, sizeDp: Int, mediaByteCache
             )
         } else {
             BasicText(initial.ifBlank { "?" }, style = typo.bodyBold.copy(color = Color.White))
+        }
+    }
+}
+
+@Composable
+private fun GitHubTokenExpiredBanner(
+    onReconfigure: () -> Unit,
+    onOpenGuide: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = LocalSaltColors.current
+    val typo = LocalSaltTypography.current
+    val shape = RoundedCornerShape(8.dp)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 8.dp)
+            .clip(shape)
+            .background(colors.danger.copy(alpha = 0.09f))
+            .border(1.dp, colors.danger.copy(alpha = 0.35f), shape)
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(RoundedCornerShape(50))
+                .background(colors.danger)
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            BasicText(
+                text = "GitHub Token 已失效",
+                style = typo.bodyBold.copy(color = colors.text),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            BasicText(
+                text = "当前配置的 GitHub 访问令牌已过期或被撤销，请重新配置以恢复高速配额和完整访问能力。",
+                style = typo.small.copy(color = colors.muted),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        val primaryShape = RoundedCornerShape(6.dp)
+        Box(
+            modifier = Modifier
+                .clip(primaryShape)
+                .background(colors.accent)
+                .clickable { onReconfigure() }
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            BasicText(text = "重新配置 Token", style = typo.small.copy(color = Color.White, fontWeight = FontWeight.SemiBold))
+        }
+        val secondaryShape = RoundedCornerShape(6.dp)
+        Box(
+            modifier = Modifier
+                .clip(secondaryShape)
+                .background(colors.surface.copy(alpha = 0.85f))
+                .border(1.dp, colors.border, secondaryShape)
+                .clickable { onOpenGuide() }
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            BasicText(text = "查看获取教程", style = typo.small.copy(color = colors.text))
+        }
+        Box(
+            modifier = Modifier
+                .clip(secondaryShape)
+                .background(colors.surface.copy(alpha = 0.85f))
+                .border(1.dp, colors.border, secondaryShape)
+                .clickable { onDismiss() }
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            BasicText(text = "暂时关闭", style = typo.small.copy(color = colors.muted))
+        }
+    }
+}
+
+@Composable
+private fun PendingRestartBanner(
+    entries: List<PendingRestartStore.Entry>,
+    onRestartNow: () -> Unit
+) {
+    val colors = LocalSaltColors.current
+    val typo = LocalSaltTypography.current
+    var expanded by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(8.dp)
+    val previewNames = remember(entries) {
+        val names = entries.take(3).map { it.pluginName() }
+        if (entries.size > 3) names.joinToString("、") + " 等" else names.joinToString("、")
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 8.dp)
+            .clip(shape)
+            .background(colors.accent.copy(alpha = 0.09f))
+            .border(1.dp, colors.accent.copy(alpha = 0.32f), shape)
+            .padding(horizontal = 14.dp, vertical = 9.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(colors.accent)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                BasicText(
+                    text = "有 ${entries.size} 个插件等待重启后生效",
+                    style = typo.bodyBold.copy(color = colors.text),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!expanded && previewNames.isNotBlank()) {
+                    BasicText(
+                        text = previewNames,
+                        style = typo.small.copy(color = colors.muted),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            val listBtnShape = RoundedCornerShape(6.dp)
+            Box(
+                modifier = Modifier
+                    .clip(listBtnShape)
+                    .background(colors.surface.copy(alpha = 0.85f))
+                    .border(1.dp, colors.border, listBtnShape)
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                BasicText(
+                    text = if (expanded) "收起列表" else "查看列表",
+                    style = typo.small.copy(color = colors.text)
+                )
+            }
+            val restartBtnShape = RoundedCornerShape(6.dp)
+            Box(
+                modifier = Modifier
+                    .clip(restartBtnShape)
+                    .background(colors.accent)
+                    .clickable { onRestartNow() }
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                BasicText(
+                    text = "立即重启",
+                    style = typo.small.copy(color = Color.White)
+                )
+            }
+        }
+
+        if (expanded) {
+            Spacer(Modifier.height(8.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(colors.accent.copy(alpha = 0.20f))
+            )
+            Spacer(Modifier.height(6.dp))
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                entries.forEach { entry ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val opShape = RoundedCornerShape(4.dp)
+                        Box(
+                            modifier = Modifier
+                                .clip(opShape)
+                                .background(colors.accent.copy(alpha = 0.16f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            BasicText(
+                                text = entry.operation().label,
+                                style = typo.small.copy(color = colors.accent)
+                            )
+                        }
+                        BasicText(
+                            text = entry.pluginName(),
+                            style = typo.body.copy(color = colors.text),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        BasicText(
+                            text = entry.versionSummary(),
+                            style = typo.small.copy(color = colors.muted),
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
         }
     }
 }

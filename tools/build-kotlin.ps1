@@ -15,15 +15,18 @@ $index = Join-Path $repo 'build\spw-compose-index.jar'
 $hostJar = Join-Path $tools 'spw-host.jar'
 $classes = Join-Path $repo 'build\kotlin-classes'
 $titlebarSource = Join-Path $repo 'src\main\kotlin\dev\saltupdater\ui\UpdateTitlebarHook.kt'
+$navCaptureSource = Join-Path $repo 'src\main\kotlin\dev\saltupdater\ui\HostNavigatorCaptureHook.kt'
 if (-not (Test-Path $index)) { throw 'Compose index missing.' }
 New-Item -ItemType Directory -Force $classes | Out-Null
 
-# 1. Compile native titlebar hook (existing 1.8.1 path)
+# 1. Compile native titlebar & host navigator capture hooks (strictly compileOnly)
+$hookSources = @($titlebarSource)
+if (Test-Path $navCaptureSource) { $hookSources += $navCaptureSource }
 $titlebarCp = "$stdlib;$saltui;$index;$hostJar;$repo\tools\spw-api.jar;$repo\build\classes"
 & (Join-Path $jdk 'bin\java.exe') -cp "$kotlinHome\lib\*" `
   org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -classpath $titlebarCp `
-  "-Xplugin=$composePlugin" -jvm-target 25 -d $classes $titlebarSource
-if ($LASTEXITCODE -ne 0) { throw "kotlinc (titlebar) failed with exit code $LASTEXITCODE" }
+  "-Xplugin=$composePlugin" -jvm-target 25 -d $classes @hookSources
+if ($LASTEXITCODE -ne 0) { throw "kotlinc (titlebar/nav-hook) failed with exit code $LASTEXITCODE" }
 
 # 2. Compile Compose UI infrastructure & README reader (strictly compileOnly against host 1.20.0)
 $composeDir = Join-Path $repo 'src\main\kotlin\dev\saltupdater\ui\compose'

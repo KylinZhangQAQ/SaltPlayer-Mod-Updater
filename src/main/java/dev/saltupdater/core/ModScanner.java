@@ -22,8 +22,12 @@ import java.util.zip.ZipFile;
 
 /** Scans the workshop plugins directory and reads PF4J manifests. */
 public final class ModScanner {
+    private record PackageCandidate(Path file, String id, String version, Manifest manifest) {
+    }
+
     private final AppPaths paths;
     private final List<String> warnings = new ArrayList<>();
+    private final Map<String, List<Path>> duplicatePackageConflicts = new HashMap<>();
 
     public ModScanner(AppPaths paths) {
         this.paths = paths;
@@ -33,8 +37,18 @@ public final class ModScanner {
         return List.copyOf(warnings);
     }
 
+    /** Returns map of {@code pluginId -> conflicting .spmod paths} detected during the last scan. */
+    public Map<String, List<Path>> duplicatePackageConflicts() {
+        Map<String, List<Path>> copy = new HashMap<>();
+        for (Map.Entry<String, List<Path>> e : duplicatePackageConflicts.entrySet()) {
+            copy.put(e.getKey(), List.copyOf(e.getValue()));
+        }
+        return copy;
+    }
+
     public List<ModInfo> scan() {
         warnings.clear();
+        duplicatePackageConflicts.clear();
         List<ModInfo> result = new ArrayList<>();
         Set<String> seenIds = new HashSet<>();
         if (!Files.isDirectory(paths.pluginsRoot)) {
@@ -42,13 +56,27 @@ public final class ModScanner {
             return result;
         }
         Set<String> enabled = readEnabledIds();
-        Map<String, Path> packageIndex = new HashMap<>();
+        Map<String, List<PackageCandidate>> packagesById = new HashMap<>();
         List<Path> packageFiles = listPackages();
         for (Path packageFile : packageFiles) {
             Manifest manifest = readManifestFromZip(packageFile);
             String id = value(manifest, "Plugin-Id");
+            String ver = value(manifest, "Plugin-Version");
             if (id != null && !id.isBlank()) {
-                packageIndex.put(id, packageFile);
+                packagesById.computeIfAbsent(id.trim(), k -> new ArrayList<>())
+                        .add(new PackageCandidate(packageFile, id.trim(), ver == null ? "" : ver.trim(), manifest));
+            }
+        }
+        for (Map.Entry<String, List<PackageCandidate>> entry : packagesById.entrySet()) {
+            if (entry.getValue().size() > 1) {
+                List<Path> conflictPaths = entry.getValue().stream().map(PackageCandidate::file).toList();
+                duplicatePackageConflicts.put(entry.getKey(), conflictPaths);
+                String desc = "检测到重复插件包冲突: pluginId=" + entry.getKey()
+                        + " packages=" + conflictPaths.stream()
+                        .map(p -> p.getFileName().toString())
+                        .toList();
+                warnings.add(desc);
+                Log.warn("[ModScanner] " + desc);
             }
         }
 
@@ -65,24 +93,26 @@ public final class ModScanner {
                 if (id == null || id.isBlank() || version == null || version.isBlank()) {
                     continue;
                 }
-                Path packageFile = paths.pluginsRoot.resolve(directory.getFileName() + ".spmod");
-                if (!Files.isRegularFile(packageFile)) {
-                    packageFile = packageIndex.get(id);
-                }
+                String trimmedId = id.trim();
+                String trimmedVersion = version.trim();
+                Path packageFile = resolvePackageForDirectory(
+                        directory, trimmedId, trimmedVersion, packagesById.get(trimmedId));
+                boolean hasConfig = detectHasConfig(manifest, directory, packageFile);
                 ModInfo info = new ModInfo(
-                        id,
-                        firstNonBlank(value(manifest, "Plugin-Name"), id),
-                        version,
+                        trimmedId,
+                        firstNonBlank(value(manifest, "Plugin-Name"), trimmedId),
+                        trimmedVersion,
                         firstNonBlank(value(manifest, "Plugin-Provider"), ""),
                         firstNonBlank(value(manifest, "Plugin-Description"), ""),
                         firstNonBlank(value(manifest, "Plugin-Open-Source-Url"), ""),
                         directory.getFileName().toString(),
                         directory,
                         packageFile,
-                        enabled == null || enabled.contains(id),
-                        false
+                        enabled == null || enabled.contains(trimmedId),
+                        false,
+                        hasConfig
                 );
-                if (seenIds.add(id)) {
+                if (seenIds.add(trimmedId)) {
                     result.add(info);
                 }
             }
@@ -93,21 +123,40 @@ public final class ModScanner {
 
         // Packages without an extracted directory are still shown so the user
         // can install them, but they cannot be loaded by SPW in that state.
-        for (Path packageFile : packageFiles) {
-            Manifest manifest = readManifestFromZip(packageFile);
-            String id = value(manifest, "Plugin-Id");
-            String version = value(manifest, "Plugin-Version");
-            if (id == null || id.isBlank() || version == null || version.isBlank() || !seenIds.add(id)) {
+        for (Map.Entry<String, List<PackageCandidate>> entry : packagesById.entrySet()) {
+            String id = entry.getKey();
+            if (seenIds.contains(id)) {
                 continue;
             }
+            List<PackageCandidate> candidates = entry.getValue().stream()
+                    .filter(c -> c.version() != null && !c.version().isBlank())
+                    .toList();
+            if (candidates.isEmpty() || !seenIds.add(id)) {
+                continue;
+            }
+            // When multiple package-only archives exist for the same Plugin-Id, never select
+            // blindly by lexicographical order (which would pick 1.9.0 over 1.10.0).
+            PackageCandidate chosen = candidates.size() == 1
+                    ? candidates.get(0)
+                    : candidates.stream()
+                    .max((a, b) -> {
+                        int cmp = Version.parse(a.version()).compareTo(Version.parse(b.version()));
+                        if (cmp != 0) return cmp;
+                        return a.file().getFileName().toString()
+                                .compareToIgnoreCase(b.file().getFileName().toString());
+                    })
+                    .orElse(candidates.get(0));
+            Path packageFile = chosen.file();
+            Manifest manifest = chosen.manifest();
             String base = packageFile.getFileName().toString();
             if (base.toLowerCase(Locale.ROOT).endsWith(".spmod")) {
                 base = base.substring(0, base.length() - ".spmod".length());
             }
+            boolean hasConfig = detectHasConfig(manifest, null, packageFile);
             result.add(new ModInfo(
                     id,
                     firstNonBlank(value(manifest, "Plugin-Name"), id),
-                    version,
+                    chosen.version(),
                     firstNonBlank(value(manifest, "Plugin-Provider"), ""),
                     firstNonBlank(value(manifest, "Plugin-Description"), ""),
                     firstNonBlank(value(manifest, "Plugin-Open-Source-Url"), ""),
@@ -115,12 +164,77 @@ public final class ModScanner {
                     null,
                     packageFile,
                     enabled == null || enabled.contains(id),
-                    true
+                    true,
+                    hasConfig
             ));
         }
 
         result.sort(Comparator.comparing(mod -> mod.displayName().toLowerCase(Locale.ROOT)));
         return result;
+    }
+
+    /**
+     * Associates a {@code .spmod} archive with an extracted plugin directory strictly by
+     * matching {@code Plugin-Id} AND {@code Plugin-Version} (never attaching an old-version
+     * archive to a newer extracted directory, and never choosing blindly by filename order).
+     */
+    private Path resolvePackageForDirectory(Path directory, String pluginId, String dirVersion,
+                                            List<PackageCandidate> candidates) {
+        if (candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        String expectedSiblingName = directory.getFileName().toString() + ".spmod";
+        // 1. Prefer exact sibling <dirName>.spmod (case-insensitive) IF its manifest version matches dirVersion
+        for (PackageCandidate c : candidates) {
+            if (c.file().getFileName().toString().equalsIgnoreCase(expectedSiblingName)
+                    && dirVersion.equals(c.version())) {
+                return c.file();
+            }
+        }
+        // 2. Otherwise match by exact Plugin-Version; if uniquely matched, associate it
+        List<PackageCandidate> versionMatched = candidates.stream()
+                .filter(c -> dirVersion.equals(c.version()))
+                .toList();
+        if (versionMatched.size() == 1) {
+            return versionMatched.get(0).file();
+        }
+        if (versionMatched.size() > 1) {
+            String msg = "目录 " + directory.getFileName() + " 存在多个同版本 .spmod 冲突（pluginId=" + pluginId
+                    + " ver=" + dirVersion + "），拒绝盲目关联";
+            warnings.add(msg);
+            Log.warn("[ModScanner] " + msg);
+            return null;
+        }
+        // 3. No .spmod matches dirVersion -> NEVER attach an old/mismatched .spmod to this directory!
+        String msg = "目录 " + directory.getFileName() + "（" + pluginId + " " + dirVersion
+                + "）未找到版本匹配的 .spmod（磁盘存在不匹配包），已拒绝错误关联";
+        warnings.add(msg);
+        Log.warn("[ModScanner] " + msg);
+        return null;
+    }
+
+    private static boolean detectHasConfig(Manifest manifest, Path directory, Path packageFile) {
+        String raw = value(manifest, "Plugin-Has-Config");
+        if ("true".equalsIgnoreCase(raw == null ? "" : raw.trim())) {
+            return true;
+        }
+        if (directory != null) {
+            if (Files.isRegularFile(directory.resolve("classes").resolve("preference_config.json"))
+                    || Files.isRegularFile(directory.resolve("preference_config.json"))) {
+                return true;
+            }
+        }
+        if (packageFile != null && Files.isRegularFile(packageFile)) {
+            try (ZipFile zip = new ZipFile(packageFile.toFile())) {
+                if (zip.getEntry("classes/preference_config.json") != null
+                        || zip.getEntry("preference_config.json") != null) {
+                    return true;
+                }
+            } catch (IOException ignored) {
+                // Ignore unreadable archive.
+            }
+        }
+        return false;
     }
 
     private List<Path> listPackages() {

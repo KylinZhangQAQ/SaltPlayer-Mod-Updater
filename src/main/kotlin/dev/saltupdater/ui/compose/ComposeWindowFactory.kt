@@ -2379,6 +2379,7 @@ object ComposeWindowFactory {
         }
         val initialBackdrop = if (effectiveDark) java.awt.Color(0x14, 0x12, 0x21) else java.awt.Color(0xDF, 0xE9, 0xFD)
 
+        window.name = "saltupdater-$key"
         window.title = title
         window.isUndecorated = true
         window.defaultCloseOperation = JFrame.DISPOSE_ON_CLOSE

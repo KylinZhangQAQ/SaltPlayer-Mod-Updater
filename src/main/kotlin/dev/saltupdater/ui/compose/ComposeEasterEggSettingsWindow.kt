@@ -64,6 +64,11 @@ object ComposeEasterEggSettingsWindow {
 
     @JvmStatic
     fun open(owner: Window?, theme: Theme, controller: SettingsController): Window? {
+        return open(owner, theme, controller, null)
+    }
+
+    @JvmStatic
+    fun open(owner: Window?, theme: Theme, controller: SettingsController, onDispose: Runnable?): Window? {
         var opened: Window? = null
         val act = Runnable {
             val handle = ComposeWindowFactory.createOrFocus(
@@ -74,7 +79,8 @@ object ComposeEasterEggSettingsWindow {
                 width = 560,
                 height = 532,
                 minWidth = 500,
-                minHeight = 480
+                minHeight = 480,
+                onDispose = onDispose
             ) { h ->
                 val themeState = remember(theme) { ComposeThemeState.shared(theme) }
                 SaltComposeTheme(state = themeState) {

@@ -329,6 +329,8 @@ private fun MarketScreen(
                                 mediaByteCache = mediaByteCache,
                                 onSelect = { controller.selectItem(item.itemKey) },
                                 onPrimary = { controller.triggerPrimaryAction(item.itemKey) },
+                                onInstallGitHub = { controller.triggerInstallFromGitHub(item.itemKey) },
+                                onOpenSteam = { controller.triggerOpenSteam(item.itemKey) },
                                 onFetchReleases = { controller.fetchReleasesForItem(item.itemKey) },
                                 onInstallRelease = { rel -> controller.triggerInstallRelease(item.itemKey, rel) },
                                 onDetail = { controller.triggerOpenDetail(item.itemKey) },
@@ -377,6 +379,8 @@ private fun MarketRowCard(
     mediaByteCache: MediaByteCache?,
     onSelect: () -> Unit,
     onPrimary: () -> Unit,
+    onInstallGitHub: () -> Unit,
+    onOpenSteam: () -> Unit,
     onFetchReleases: () -> java.util.concurrent.CompletableFuture<List<dev.saltupdater.core.ReleaseInfo>>,
     onInstallRelease: (dev.saltupdater.core.ReleaseInfo) -> Unit,
     onDetail: () -> Unit,
@@ -409,23 +413,62 @@ private fun MarketRowCard(
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 SaltBadgeChip(item.source.label)
-                if (item.installed) {
-                    val instShape = RoundedCornerShape(6.dp)
-                    Box(
-                        modifier = Modifier
-                            .clip(instShape)
-                            .background(colors.success.copy(alpha = 0.14f))
-                            .border(1.dp, colors.success.copy(alpha = 0.28f), instShape)
-                            .padding(horizontal = 8.dp, vertical = 2.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        BasicText(
-                            text = if (item.installedVersion.isNotBlank()) "已安装 v${item.installedVersion}" else "已安装",
-                            style = typo.meta.copy(color = colors.success, fontWeight = FontWeight.Medium),
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                when (item.installStatus) {
+                    MarketItemSnapshot.InstallStatus.INSTALLED_STARTED -> {
+                        val instShape = RoundedCornerShape(6.dp)
+                        Box(
+                            modifier = Modifier
+                                .clip(instShape)
+                                .background(colors.success.copy(alpha = 0.14f))
+                                .border(1.dp, colors.success.copy(alpha = 0.28f), instShape)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            BasicText(
+                                text = if (item.installedVersion.isNotBlank()) "已安装 · 已启用 v${item.installedVersion}" else "已安装 · 已启用",
+                                style = typo.meta.copy(color = colors.success, fontWeight = FontWeight.Medium),
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
+                    MarketItemSnapshot.InstallStatus.INSTALLED_DISABLED -> {
+                        val instShape = RoundedCornerShape(6.dp)
+                        Box(
+                            modifier = Modifier
+                                .clip(instShape)
+                                .background(colors.warning.copy(alpha = 0.14f))
+                                .border(1.dp, colors.warning.copy(alpha = 0.28f), instShape)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            BasicText(
+                                text = if (item.installedVersion.isNotBlank()) "已安装 · 未启用 v${item.installedVersion}" else "已安装 · 未启用",
+                                style = typo.meta.copy(color = colors.warning, fontWeight = FontWeight.Medium),
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                    MarketItemSnapshot.InstallStatus.FAILED -> {
+                        val failShape = RoundedCornerShape(6.dp)
+                        Box(
+                            modifier = Modifier
+                                .clip(failShape)
+                                .background(colors.danger.copy(alpha = 0.14f))
+                                .border(1.dp, colors.danger.copy(alpha = 0.28f), failShape)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            BasicText(
+                                text = if (item.installStatusDetail.isNotBlank()) "失败：${item.installStatusDetail}" else "安装失败",
+                                style = typo.meta.copy(color = colors.danger, fontWeight = FontWeight.Medium),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    MarketItemSnapshot.InstallStatus.NOT_INSTALLED -> Unit
                 }
                 if (item.downloading) {
                     SaltBadgeChip(if (item.downloadPercent >= 0) "下载中 ${item.downloadPercent}%" else "下载中")
@@ -450,18 +493,24 @@ private fun MarketRowCard(
                 SaltButton(text = "README", onClick = onReadme)
             }
             SaltButton(text = "详情", onClick = onDetail)
+            if (item.hasLinkedGitHub()) {
+                SaltButton(text = "Steam 打开", onClick = onOpenSteam)
+            }
+            val isGitHubInstallable = item.canInstallFromGitHub()
             val actionLabel = when {
                 item.downloading -> "下载中"
-                item.source == MarketItemSnapshot.Source.STEAM -> "Steam 打开"
+                !isGitHubInstallable -> "Steam 打开"
+                item.installStatus == MarketItemSnapshot.InstallStatus.FAILED -> "重试安装"
                 item.installed -> "更新 / 重装"
+                item.hasLinkedGitHub() -> "GitHub 安装"
                 else -> "安装"
             }
-            if (item.source == MarketItemSnapshot.Source.GITHUB) {
+            if (isGitHubInstallable) {
                 SaltReleaseSplitButton(
                     identityKey = "market-win:${item.itemKey}",
                     text = actionLabel,
                     installedVersion = item.installedVersion,
-                    onPrimaryClick = onPrimary,
+                    onPrimaryClick = if (item.hasLinkedGitHub()) onInstallGitHub else onPrimary,
                     fetchReleases = onFetchReleases,
                     onSelectRelease = onInstallRelease,
                     primary = !item.downloading,

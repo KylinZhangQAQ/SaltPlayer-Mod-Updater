@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -83,6 +85,7 @@ import java.awt.Window
 import java.util.function.Consumer
 
 private val SettingsHandCursor = PointerIcon(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR))
+private val SettingsLabelWidth = 126.dp
 
 /**
  * Compose Desktop implementation of the Update Center Settings window.
@@ -131,6 +134,7 @@ object ComposeSettingsWindow {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsScreen(
     handle: ComposeWindowHandle,
@@ -205,7 +209,11 @@ private fun SettingsScreen(
             ) {
                 // 1.8.1 Flat Single-Column Form (No Nested Card Borders)
                 SettingsRow("自动检查") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         for (mode in Settings.AutoCheckMode.values()) {
                             SettingsOptionChip(
                                 label = mode.label,
@@ -259,9 +267,11 @@ private fun SettingsScreen(
                     }
                 }
                 SettingsRow("节日与节气彩蛋") {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically
                     ) {
                         SaltButton("配置与预览", onClick = { controller.triggerOpenEasterEggSettings() })
                         BasicText(
@@ -276,7 +286,7 @@ private fun SettingsScreen(
                         )
                     }
                 }
-                SettingsToggleRow("保留安装备份", draft.backupEnabled) { checked ->
+                SettingsToggleSettingRow("保留安装备份", draft.backupEnabled) { checked ->
                     update { s ->
                         SettingsSnapshot(
                             s.autoCheckMode, s.includePrerelease, s.autoRestart, s.openOnStart,
@@ -286,7 +296,12 @@ private fun SettingsScreen(
                     }
                 }
                 SettingsRow("保留备份数") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically
+                    ) {
                         for (count in listOf(1, 2, 3, 5)) {
                             SettingsOptionChip(
                                 label = count.toString(),
@@ -304,10 +319,27 @@ private fun SettingsScreen(
                         }
                     }
                 }
-                SettingsRow("备份管理") {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                SettingsRow(
+                    label = "备份管理",
+                    following = {
+                        val backupSummaryText = if (state.backupError.isNotBlank()) {
+                            "当前备份：读取失败（${state.backupError}）"
+                        } else {
+                            "当前备份：${state.backupEntries} 个 | ${DesktopUtil.formatBytes(state.backupBytes)}"
+                        }
+                        BasicText(
+                            text = backupSummaryText,
+                            style = typo.meta.copy(
+                                color = if (state.backupError.isNotBlank()) colors.danger else colors.textFaint
+                            )
+                        )
+                    }
+                ) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically
                     ) {
                         SaltButton("恢复备份", onClick = { controller.triggerRestoreBackups() })
                         SaltButton("清理全部备份", onClick = {
@@ -332,13 +364,95 @@ private fun SettingsScreen(
                             }
                         })
                         SaltButton("打开备份文件夹", onClick = { controller.triggerOpenBackupsFolder() })
-                        BasicText(
-                            text = "当前备份：${state.backupEntries} 个 | ${DesktopUtil.formatBytes(state.backupBytes)}",
-                            style = typo.meta.copy(color = colors.textFaint)
-                        )
                     }
                 }
-                SettingsRow("GitHub Token") {
+                SettingsFirstLineTextRow(
+                    label = "缓存管理",
+                    text = "清除插件缓存可以解决列表内容或图片显示异常。清理后，相关内容将在下次访问时重新加载。",
+                    following = {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SaltButton(
+                                text = if (state.cacheClearing) "正在清理…" else "清除缓存",
+                                enabled = !state.cacheClearing,
+                                onClick = {
+                                    ComposeConfirmDialog.confirm(
+                                        owner = handle.window,
+                                        theme = Theme(themeState.fontFamilyName, themeState.fontScale),
+                                        title = "清除缓存？",
+                                        heading = "清除缓存？",
+                                        subtitle = "即将清除插件保存的列表数据缓存、图片缓存及图片解码缓存。清理后，相关内容需要重新从网络加载，首次访问可能稍慢。",
+                                        details = "仅清除本插件缓存，不会删除已安装插件、用户设置、GitHub Token、插件备份、下载记录或其他插件数据。",
+                                        confirmLabel = "确认清除",
+                                        cancelLabel = "取消"
+                                    ).thenAccept { confirmed ->
+                                        if (confirmed == true) {
+                                            controller.clearCaches()
+                                        }
+                                    }
+                                }
+                            )
+                            when {
+                                state.cacheClearing -> BasicText(
+                                    text = "正在清理缓存…",
+                                    style = typo.meta.copy(color = colors.accentBlue)
+                                )
+                                state.cacheNotice.isNotBlank() -> BasicText(
+                                    text = state.cacheNotice,
+                                    style = typo.meta.copy(color = colors.success)
+                                )
+                                state.cacheError.isNotBlank() -> BasicText(
+                                    text = state.cacheError,
+                                    style = typo.meta.copy(color = colors.danger)
+                                )
+                            }
+                        }
+                    }
+                )
+                SettingsRow(
+                    label = "GitHub Token",
+                    following = {
+                        val tokenSnap = state.tokenStatus
+                        val dotColor = when (tokenSnap?.status()) {
+                            dev.saltupdater.core.GitHubTokenStateManager.TokenStatus.VALID -> colors.success
+                            dev.saltupdater.core.GitHubTokenStateManager.TokenStatus.EXPIRED_OR_INVALID -> colors.danger
+                            dev.saltupdater.core.GitHubTokenStateManager.TokenStatus.RATE_LIMITED -> colors.warning
+                            else -> colors.textFaint
+                        }
+                        val statusText = "当前状态：${tokenSnap?.statusBadgeText() ?: "未配置（匿名 60 次/小时）"}"
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(dotColor)
+                            )
+                            BasicText(
+                                text = statusText,
+                                style = typo.meta.copy(
+                                    color = if (tokenSnap?.status() == dev.saltupdater.core.GitHubTokenStateManager.TokenStatus.EXPIRED_OR_INVALID)
+                                        colors.danger else colors.textFaint
+                                )
+                            )
+                            if (tokenSnap?.status() == dev.saltupdater.core.GitHubTokenStateManager.TokenStatus.EXPIRED_OR_INVALID) {
+                                BasicText(
+                                    text = "立即重新配置",
+                                    style = typo.meta.copy(color = colors.accent, fontWeight = FontWeight.SemiBold),
+                                    modifier = Modifier.clickable { controller.triggerOpenTokenGuide() }
+                                )
+                            }
+                        }
+                    }
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -391,9 +505,11 @@ private fun SettingsScreen(
                     )
                 }
                 SettingsRow("外观主题") {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically
                     ) {
                         for (tm in Settings.ThemeMode.values()) {
                             SettingsOptionChip(
@@ -476,25 +592,26 @@ private fun SettingsScreen(
                         }
                     )
                 }
-                SettingsRow("窗口大小") {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        SaltButton(
-                            text = "恢复默认窗口大小",
-                            onClick = { controller.triggerResetMainWindowSize() }
-                        )
+                SettingsRow(
+                    label = "窗口大小",
+                    following = {
                         BasicText(
                             text = "恢复主窗口及全部已打开子窗口为各自默认尺寸，并居中到各自当前显示器",
                             style = typo.meta.copy(color = colors.textFaint)
                         )
                     }
+                ) {
+                    SaltButton(
+                        text = "恢复默认窗口大小",
+                        onClick = { controller.triggerResetMainWindowSize() }
+                    )
                 }
-                BasicText(
-                    text = "Token 只保存在本机插件数据目录；匿名访问 GitHub API 限额为 60 次/小时。代理留空会自动使用 Windows 系统代理；填 direct 强制直连。",
-                    style = typo.meta.copy(color = colors.textFaint)
-                )
+                SettingsRow("") {
+                    BasicText(
+                        text = "Token 只保存在本机插件数据目录；匿名访问 GitHub API 限额为 60 次/小时。代理留空会自动使用 Windows 系统代理；填 direct 强制直连。",
+                        style = typo.meta.copy(color = colors.textFaint)
+                    )
+                }
 
                 if (state.saveError.isNotBlank()) {
                     Box(
@@ -598,20 +715,95 @@ private fun SettingsCard(title: String, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun SettingsRow(label: String, control: @Composable () -> Unit) {
+private fun SettingsRow(
+    label: String,
+    following: (@Composable () -> Unit)? = null,
+    control: @Composable () -> Unit
+) {
     val colors = LocalSaltColors.current
     val typo = LocalSaltTypography.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        BasicText(
-            text = label,
-            style = typo.small.copy(color = colors.text),
-            modifier = Modifier.width(126.dp)
-        )
-        Box(modifier = Modifier.weight(1f)) {
-            control()
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (label.isNotBlank()) {
+                BasicText(
+                    text = label,
+                    style = typo.small.copy(color = colors.text),
+                    modifier = Modifier.width(SettingsLabelWidth).padding(end = 12.dp)
+                )
+            } else {
+                Spacer(Modifier.width(SettingsLabelWidth))
+            }
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.Start
+                ) {
+                    control()
+                }
+            }
+        }
+        if (following != null) {
+            Spacer(Modifier.height(6.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = SettingsLabelWidth)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.Start
+                ) {
+                    following()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsFirstLineTextRow(
+    label: String,
+    text: String,
+    following: (@Composable () -> Unit)? = null
+) {
+    val colors = LocalSaltColors.current
+    val typo = LocalSaltTypography.current
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(modifier = Modifier.fillMaxWidth()) {
+            BasicText(
+                text = label,
+                style = typo.small.copy(color = colors.text),
+                modifier = Modifier
+                    .width(SettingsLabelWidth)
+                    .padding(end = 12.dp)
+                    .alignByBaseline()
+            )
+            BasicText(
+                text = text,
+                style = typo.meta.copy(color = colors.textFaint),
+                modifier = Modifier.weight(1f).alignByBaseline()
+            )
+        }
+        if (following != null) {
+            Spacer(Modifier.height(6.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = SettingsLabelWidth)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.Start
+                ) {
+                    following()
+                }
+            }
         }
     }
 }
@@ -620,32 +812,57 @@ private fun SettingsRow(label: String, control: @Composable () -> Unit) {
 private fun SettingsToggleRow(label: String, checked: Boolean, onToggle: (Boolean) -> Unit) {
     val colors = LocalSaltColors.current
     val typo = LocalSaltTypography.current
-    // 1.8.1 Flat Form Style: indented 126dp to align with right control column, switch on LEFT, label on RIGHT
+    // Grouped under auto-check: switch + description remain inside the content column.
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .pointerHoverIcon(SettingsHandCursor)
             .clickable { onToggle(!checked) }
-            .padding(start = 126.dp, top = 2.dp, bottom = 2.dp),
+            .padding(start = SettingsLabelWidth, top = 2.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        SettingsSwitch(checked)
+        BasicText(label, style = typo.small.copy(color = colors.text, fontWeight = FontWeight.Medium))
+    }
+}
+
+@Composable
+private fun SettingsToggleSettingRow(label: String, checked: Boolean, onToggle: (Boolean) -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pointerHoverIcon(SettingsHandCursor)
+            .clickable { onToggle(!checked) }
+    ) {
+        SettingsRow(label) {
+            Box(
+                modifier = Modifier.height(30.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                SettingsSwitch(checked)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSwitch(checked: Boolean) {
+    val colors = LocalSaltColors.current
+    Box(
+        modifier = Modifier
+            .size(width = 38.dp, height = 22.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(if (checked) colors.accentBlue else colors.divider)
+            .padding(3.dp),
+        contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart
+    ) {
         Box(
             modifier = Modifier
-                .size(width = 38.dp, height = 22.dp)
-                .clip(RoundedCornerShape(11.dp))
-                .background(if (checked) colors.accentBlue else colors.divider)
-                .padding(3.dp),
-            contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(16.dp)
-                    .clip(CircleShape)
-                    .background(Color.White)
-            )
-        }
-        BasicText(label, style = typo.small.copy(color = colors.text, fontWeight = FontWeight.Medium))
+                .size(16.dp)
+                .clip(CircleShape)
+                .background(Color.White)
+        )
     }
 }
 

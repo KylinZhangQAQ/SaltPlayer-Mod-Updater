@@ -30,7 +30,84 @@ public record DownloadTaskSnapshot(
         boolean canRemove,
         boolean cancelling,
         long startedAt,
-        long updatedAt) {
+        long updatedAt,
+        String pluginId,
+        PermissionAuthState permissionState,
+        String permissionDetail) {
+
+    /**
+     * Explicit lifecycle state for host permission confirmation after a plugin
+     * has been downloaded and hot-imported into Salt Player.
+     */
+    public enum PermissionAuthState {
+        NONE,
+        WAITING_PERMISSION,
+        AUTHORIZING,
+        AUTHORIZED,
+        STARTED,
+        FAILED
+    }
+
+    /** Backward-compatible 18-arg constructor for existing callers and tests. */
+    public DownloadTaskSnapshot(
+            String taskId,
+            long generation,
+            String displayName,
+            String version,
+            ModRow.Status status,
+            String statusLabel,
+            int percent,
+            boolean indeterminate,
+            long doneBytes,
+            long totalBytes,
+            double bytesPerSecond,
+            String metaText,
+            String errorText,
+            boolean canCancel,
+            boolean canRemove,
+            boolean cancelling,
+            long startedAt,
+            long updatedAt) {
+        this(taskId, generation, displayName, version, status, statusLabel, percent, indeterminate,
+                doneBytes, totalBytes, bytesPerSecond, metaText, errorText, canCancel, canRemove,
+                cancelling, startedAt, updatedAt, "", PermissionAuthState.NONE, "");
+    }
+
+    public boolean canAuthorize() {
+        PermissionAuthState ps = permissionState != null ? permissionState : PermissionAuthState.NONE;
+        return ps == PermissionAuthState.WAITING_PERMISSION
+                || ps == PermissionAuthState.AUTHORIZING
+                || ps == PermissionAuthState.FAILED;
+    }
+
+    public boolean isWaitingPermission() {
+        PermissionAuthState ps = permissionState != null ? permissionState : PermissionAuthState.NONE;
+        return ps == PermissionAuthState.WAITING_PERMISSION
+                || ps == PermissionAuthState.AUTHORIZING
+                || ps == PermissionAuthState.AUTHORIZED;
+    }
+
+    public DownloadTaskSnapshot withPermissionState(
+            String realPluginId,
+            PermissionAuthState nextPermState,
+            String nextPermDetail,
+            String overrideStatusLabel,
+            String overrideMetaText) {
+        PermissionAuthState safeState = nextPermState != null ? nextPermState : PermissionAuthState.NONE;
+        String safePid = (realPluginId != null && !realPluginId.isBlank()) ? realPluginId : this.pluginId;
+        String safeDetail = nextPermDetail != null ? nextPermDetail : "";
+        String effLabel = (overrideStatusLabel != null && !overrideStatusLabel.isBlank())
+                ? overrideStatusLabel : this.statusLabel;
+        String effMeta = (overrideMetaText != null && !overrideMetaText.isBlank())
+                ? overrideMetaText : this.metaText;
+        int effPct = (safeState != PermissionAuthState.NONE && this.percent < 0) ? 100 : this.percent;
+        return new DownloadTaskSnapshot(
+                taskId, generation, displayName, version, status, effLabel,
+                effPct, false, doneBytes, totalBytes, 0.0, effMeta, errorText,
+                false, true, false, startedAt, System.currentTimeMillis(),
+                safePid, safeState, safeDetail
+        );
+    }
 
     public boolean isActive() {
         return status == ModRow.Status.DOWNLOADING || status == ModRow.Status.INSTALLING;
@@ -228,6 +305,10 @@ public record DownloadTaskSnapshot(
                 && cancelling == other.cancelling
                 && startedAt == other.startedAt
                 && status == other.status
+                && permissionState == other.permissionState
+                && java.util.Objects.equals(statusLabel, other.statusLabel)
+                && java.util.Objects.equals(pluginId, other.pluginId)
+                && java.util.Objects.equals(permissionDetail, other.permissionDetail)
                 && taskId.equals(other.taskId)
                 && displayName.equals(other.displayName)
                 && version.equals(other.version)

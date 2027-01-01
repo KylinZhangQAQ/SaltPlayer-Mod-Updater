@@ -251,13 +251,15 @@ private fun BackupManagerContent(
 ) {
     val colors = LocalSaltColors.current
     val typo = LocalSaltTypography.current
-    var entries by remember { mutableStateOf(service.backupEntries()) }
+    // One read-only snapshot powers both rows and the count/size shown elsewhere.
+    var scan by remember { mutableStateOf(service.backupScan()) }
+    val entries = scan.entries()
     var restoringId by remember { mutableStateOf<String?>(null) }
     var statusBanner by remember { mutableStateOf("") }
     val scrollState = rememberScrollState()
 
     fun refreshEntries() {
-        entries = service.backupEntries()
+        scan = service.backupScan()
     }
 
     Column(
@@ -311,6 +313,22 @@ private fun BackupManagerContent(
                 }
             }
 
+            if (scan.error().isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.danger.copy(alpha = 0.10f))
+                        .border(1.dp, colors.danger.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    BasicText(
+                        text = "读取备份目录失败：${scan.error()}",
+                        style = typo.small.copy(color = colors.danger)
+                    )
+                }
+            }
+
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 if (entries.isEmpty()) {
                     Box(
@@ -323,8 +341,12 @@ private fun BackupManagerContent(
                         contentAlignment = Alignment.CenterStart
                     ) {
                         BasicText(
-                            text = "当前没有可用备份。安装或更新插件后会自动保留。",
-                            style = typo.body.copy(color = colors.muted)
+                            text = if (scan.error().isNotBlank()) {
+                                "无法读取备份目录，请检查目录权限后点击“刷新”重试。"
+                            } else {
+                                "当前没有可用备份。安装或更新插件后会自动保留。"
+                            },
+                            style = typo.body.copy(color = if (scan.error().isNotBlank()) colors.danger else colors.muted)
                         )
                     }
                 } else {
@@ -390,8 +412,16 @@ private fun BackupManagerContent(
                         text = "打开备份目录",
                         enabled = restoringId == null,
                         onClick = {
-                            val dir = service.paths()?.backupsDir
-                            if (dir != null) DesktopUtil.openFolder(dir)
+                            val paths = service.paths()
+                            if (paths == null) {
+                                dev.saltupdater.core.Host.toast("备份目录尚未就绪，无法打开", dev.saltupdater.core.Host.ToastType.ERROR)
+                            } else {
+                                dev.saltupdater.core.FileExplorerService.openPluginManaged(
+                                    paths.openableBackupsDir(),
+                                    paths,
+                                    "备份目录"
+                                )
+                            }
                         }
                     )
                 }

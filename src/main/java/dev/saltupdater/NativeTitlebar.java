@@ -70,6 +70,32 @@ public final class NativeTitlebar {
         return install(null);
     }
 
+    /**
+     * Resolves (via fingerprint cache or structural scan) the titlebar Row hook anchor
+     * for the currently running Salt Player host JAR.
+     */
+    public static HookTarget resolveTarget(Path dataDir) {
+        try {
+            Path hostJar = findHostJar();
+            if (hostJar == null) {
+                return null;
+            }
+            String fingerprint = jarFingerprint(hostJar);
+            HookTarget target = loadCache(dataDir, fingerprint);
+            if (target != null && isLoadable(target)) {
+                return target;
+            }
+            target = discover(hostJar);
+            if (target != null) {
+                saveCache(dataDir, fingerprint, target);
+            }
+            return target;
+        } catch (Throwable failure) {
+            Log.warn("解析宿主标题栏注入锚点失败: " + failure);
+            return null;
+        }
+    }
+
     public static HookHandle install(Path dataDir) {
         try {
             if (!WorkshopApi.manager().isPermissionGranted(PluginPermission.CLASS_TRANSFORM)) {

@@ -107,9 +107,15 @@ public final class Downloader {
     }
 
     private final Settings settings;
+    private final GitHubTokenStateManager tokenStateManager;
 
     public Downloader(Settings settings) {
+        this(settings, null);
+    }
+
+    public Downloader(Settings settings, GitHubTokenStateManager tokenStateManager) {
         this.settings = settings;
+        this.tokenStateManager = tokenStateManager;
     }
 
     public Path download(AssetInfo asset, Path target, ProgressListener listener, CancelToken cancel)
@@ -183,17 +189,21 @@ public final class Downloader {
                                  ProgressListener listener, CancelToken cancel,
                                  long[] lastDataNanosRef) throws IOException, UpdateError {
         String current = asset.url();
+        long reqGen = tokenStateManager != null ? tokenStateManager.generation() : 0L;
         for (int redirect = 0; redirect < 8; redirect++) {
             cancel.throwIfCancelled();
             HttpURLConnection connection = null;
+            boolean sentToken = false;
             try {
                 connection = open(current);
                 connection.setRequestMethod("GET");
                 connection.setRequestProperty("User-Agent", USER_AGENT);
                 connection.setRequestProperty("Accept", "application/octet-stream");
                 connection.setRequestProperty("Accept-Encoding", "identity");
-                if (!settings.githubToken.isBlank() && isGitHubApiOrSite(current)) {
-                    connection.setRequestProperty("Authorization", "Bearer " + settings.githubToken.trim());
+                String tokenVal = settings != null && settings.githubToken != null ? settings.githubToken.trim() : "";
+                if (!tokenVal.isEmpty() && isGitHubApiOrSite(current)) {
+                    connection.setRequestProperty("Authorization", "Bearer " + tokenVal);
+                    sentToken = true;
                 }
                 int status = connection.getResponseCode();
                 if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
@@ -207,7 +217,7 @@ public final class Downloader {
                 }
                 if (status != 200) {
                     String body = readSmall(connection.getErrorStream());
-                    throw mapHttp(status, body);
+                    throw mapHttp(status, body, connection, sentToken, reqGen);
                 }
                 long total = connection.getContentLengthLong();
                 if (total <= 0 && asset.size() > 0) {
@@ -402,14 +412,35 @@ public final class Downloader {
         return ProxySupport.resolve(settings.proxy);
     }
 
-    private UpdateError mapHttp(int status, String body) {
+    private UpdateError mapHttp(int status, String body, HttpURLConnection connection,
+                                boolean sentToken, long reqGen) {
+        GitHubApiErrorClassifier.Classification c = GitHubApiErrorClassifier.classify(
+                status,
+                body,
+                connection != null ? connection.getHeaderField("X-RateLimit-Limit") : null,
+                connection != null ? connection.getHeaderField("X-RateLimit-Remaining") : null,
+                connection != null ? connection.getHeaderField("X-RateLimit-Reset") : null,
+                connection != null ? connection.getHeaderField("Retry-After") : null,
+                sentToken,
+                null);
+        if (tokenStateManager != null) {
+            if (c.isAuthFailure()) {
+                tokenStateManager.reportAuthFailure(reqGen, sentToken, "Downloader");
+            } else if (c.isRateLimit()) {
+                tokenStateManager.reportRateLimited(reqGen, sentToken, c.rateLimit(), c.rateRemaining(),
+                        c.rateResetEpochSec(), c.retryAfterSec(), "Downloader");
+            }
+        }
+        if (status == 401 || c.isRateLimit() || c.category() == GitHubApiErrorClassifier.ErrorCategory.ORG_SSO_REQUIRED) {
+            return c.toUpdateError(body, null);
+        }
         if (status == 404) {
             return UpdateError.http("DL-404", "下载地址不存在（HTTP 404）",
                     "Release 资产可能已被删除；重新检查更新，或打开发布页手动下载。", status, body);
         }
-        if (status == 403 || status == 429) {
-            return UpdateError.http("DL-403", "下载被 GitHub 拒绝（HTTP " + status + "）",
-                    "如果是私有仓库，请填写 Token；也可能是请求过于频繁，稍后重试。", status, body);
+        if (status == 403) {
+            return UpdateError.http("DL-403", "下载被 GitHub 拒绝（HTTP 403）",
+                    "如果是私有仓库，请填写有权限的 Token；也可能是请求受限，稍后重试。", status, body);
         }
         if (status >= 500) {
             return UpdateError.http("DL-5XX", "GitHub 下载服务器暂时不可用（HTTP " + status + "）",

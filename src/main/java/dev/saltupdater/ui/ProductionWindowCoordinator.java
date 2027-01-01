@@ -3,8 +3,11 @@ package dev.saltupdater.ui;
 import dev.saltupdater.core.DesktopUtil;
 import dev.saltupdater.core.DownloadSpeedTracker;
 import dev.saltupdater.core.Downloader;
+import dev.saltupdater.core.FileExplorerService;
+import dev.saltupdater.core.CacheClearResult;
 import dev.saltupdater.core.GitHubClient;
 import dev.saltupdater.core.GitHubRepoItem;
+import dev.saltupdater.core.GitHubTokenStateManager;
 import dev.saltupdater.core.Host;
 import dev.saltupdater.core.HttpMediaRepository;
 import dev.saltupdater.core.HttpReadmeRepository;
@@ -42,6 +45,8 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -60,6 +65,8 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
     private final UpdateService service;
     private final Theme theme;
     private final MediaByteCache sharedMediaCache;
+    private final ExecutorService cacheClearExecutor;
+    private final AtomicBoolean cacheClearInFlight = new AtomicBoolean(false);
     private final GitHubClient githubClient;
     private final SteamWorkshopClient steamClient;
     private final ReadmeRepository readmeRepository;
@@ -79,6 +86,7 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
     private final SolarTermManager solarTermManager;
 
     private final UpdateService.Listener serviceListener;
+    private final java.util.function.Consumer<Long> tokenRecoveryListener;
     private final UserActionPrompter prompter;
     private final AtomicBoolean marketLoadedOnce = new AtomicBoolean(false);
     private final AtomicBoolean batchUpdateRunning = new AtomicBoolean(false);
@@ -117,6 +125,17 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
             UserActionPrompter prompterOverride
     ) {
         this.service = Objects.requireNonNull(service, "service");
+        String spwVer = (service.paths() != null && service.paths().context != null)
+                ? service.paths().context.getSpwVersion() : "";
+        this.defaultNativeImportAdapter = new dev.saltupdater.host.NativePluginImportAdapter(spwVer);
+        this.defaultNativeUpdateAdapter = new dev.saltupdater.host.NativePluginUpdateAdapter(spwVer);
+        this.defaultHotUpdateGuardStore = (service.paths() != null && service.paths().backupsDir != null)
+                ? new dev.saltupdater.host.HotUpdateGuardStore(
+                        service.paths().backupsDir,
+                        dev.saltupdater.host.HotUpdateGuardStore.DEFAULT_MAX_SUCCEEDED_BACKUPS,
+                        dev.saltupdater.host.HotUpdateGuardStore.DEFAULT_SUCCEEDED_RETENTION_MS,
+                        spwVer)
+                : null;
         Settings settings = service.settings();
         this.theme = themeOverride != null
                 ? themeOverride
@@ -126,9 +145,15 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
             mediaCache.withDiskCache(service.paths().dataDir.resolve("media-cache"));
         }
         this.sharedMediaCache = mediaCache;
-        this.githubClient = new GitHubClient(settings);
+        this.cacheClearExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread thread = new Thread(r, "spw-cache-clear");
+            thread.setDaemon(true);
+            return thread;
+        });
+        GitHubTokenStateManager tokenStateManager = service.tokenStateManager();
+        this.githubClient = new GitHubClient(settings, tokenStateManager);
         this.steamClient = new SteamWorkshopClient(settings);
-        this.readmeRepository = new HttpReadmeRepository(settings);
+        this.readmeRepository = new HttpReadmeRepository(settings, tokenStateManager);
         this.uiDispatcher = uiDispatcher != null ? uiDispatcher : edtDispatcher();
         this.prompter = prompterOverride != null ? prompterOverride : UserActionPrompter.createDefault(this.theme);
 
@@ -158,6 +183,12 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                 service,
                 this.uiDispatcher
         );
+        this.downloadController.setAuthorizeAction((taskId, pluginId) ->
+                triggerPermissionAuthorization(taskId, pluginId, false));
+        this.downloadController.setRuntimeStateQuery(pluginId ->
+                activeNativeImportAdapter().queryPluginRuntime(pluginId));
+        this.downloadController.setEnableLoadedPluginAction(pluginId ->
+                activeNativeImportAdapter().tryEnableLoadedPlugin(pluginId));
 
         this.settingsController = new SettingsController(
                 settings,
@@ -193,15 +224,34 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                     }
 
                     @Override
+                    public String backupError() {
+                        InstallService.BackupStats stats = service.backupStats();
+                        return stats != null ? stats.error() : "备份目录扫描未返回结果";
+                    }
+
+                    @Override
+                    public SettingsController.BackupSummary backupSummary() {
+                        InstallService.BackupStats stats = service.backupStats();
+                        return stats != null
+                                ? new SettingsController.BackupSummary(stats.entries(), stats.bytes(), stats.error())
+                                : new SettingsController.BackupSummary(0, 0L, "备份目录扫描未返回结果");
+                    }
+
+                    @Override
                     public int clearBackups() {
                         return service.clearBackups();
                     }
 
                     @Override
                     public void onOpenBackupsFolder() {
-                        if (service.paths() != null) {
-                            DesktopUtil.openFolder(service.paths().backupsDir);
+                        if (service.paths() == null) {
+                            Host.toast("备份目录尚未就绪，无法打开", Host.ToastType.ERROR);
+                            return;
                         }
+                        FileExplorerService.openPluginManaged(
+                                service.paths().openableBackupsDir(),
+                                service.paths(),
+                                "备份文件夹");
                     }
 
                     @Override
@@ -245,6 +295,11 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                     }
 
                     @Override
+                    public CompletableFuture<CacheClearResult> clearAllCaches() {
+                        return ProductionWindowCoordinator.this.clearAllCaches();
+                    }
+
+                    @Override
                     public void onApplied(SettingsSnapshot snapshot) {
                         if (snapshot != null) {
                             service.setMaxConcurrentDownloads(snapshot.maxConcurrentDownloads);
@@ -262,7 +317,8 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                         }
                     }
                 },
-                this.uiDispatcher
+                this.uiDispatcher,
+                tokenStateManager
         );
 
         this.detailController = new PluginDetailController(
@@ -311,12 +367,12 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
 
                     @Override
                     public void onOpenPlugin(ModRow row) {
-                        openModFolder(row);
+                        openPlugin(row);
                     }
 
                     @Override
                     public void onUninstall(ModRow row) {
-                        openModManagement();
+                        uninstallPlugin(row);
                     }
 
                     @Override
@@ -414,7 +470,8 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                     @Override
                     public void onOpenReadme(MarketItemSnapshot snapshot) {
                         if (snapshot == null) return;
-                        openReadme(snapshot.title, snapshot.repoSlug, snapshot.url, null);
+                        String repoHtml = snapshot.readmeRepoHtmlUrl();
+                        openReadme(snapshot.title, snapshot.repoSlug, repoHtml, null);
                     }
                 },
                 this.uiDispatcher
@@ -449,7 +506,7 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
 
                     @Override
                     public void onUninstall(ModRow row) {
-                        openModManagement();
+                        uninstallPlugin(row);
                     }
 
                     @Override
@@ -525,6 +582,15 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                     public void onOpenPluginDetailWindow(String pluginId) {
                         openPluginDetailById(pluginId);
                     }
+
+                    @Override
+                    public CompletableFuture<?> onRestartHostNow() {
+                        int count = service.pendingRestartCount();
+                        String msg = count > 0
+                                ? "正在重启 Salt Player，使 " + count + " 个插件生效..."
+                                : "正在重启 Salt Player...";
+                        return restartApplication(msg);
+                    }
                 },
                 this.uiDispatcher,
                 settings != null && (settings.themeMode == Settings.ThemeMode.DARK
@@ -535,6 +601,7 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
             ScrollSpeedSpec.apply(settings);
             applyGlobalComposeSettings(settings.themeMode, settings.fontFamily, settings.fontScale, settings.scrollSpeed);
         }
+        this.mainController.setPendingRestarts(service.pendingRestarts());
 
         // Lazy-load market data the first time the user navigates to the Market tab.
         this.mainController.subscribe(state -> {
@@ -581,6 +648,24 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
             Settings s = service.settings();
             return s == null || (s.easterEggsMasterEnabled && s.festivalEasterEggsEnabled);
         });
+
+        this.tokenRecoveryListener = newGen -> {
+            if (closed) return;
+            this.uiDispatcher.dispatch(() -> {
+                if (closed) return;
+                try {
+                    MarketState ms = marketController.state();
+                    if (ms != null && ((ms.errorText != null && !ms.errorText.isBlank()) || (marketLoadedOnce.get() && ms.githubTotalCount == 0))) {
+                        Log.info("[GitHubToken] 检测到新 Token 已生效 (gen=" + newGen + ")，自动刷新先前失败的插件市场列表");
+                        marketController.refresh();
+                    }
+                } catch (Throwable ignored) {
+                }
+            });
+        };
+        if (tokenStateManager != null) {
+            tokenStateManager.addRecoveryListener(this.tokenRecoveryListener);
+        }
     }
 
     public MainWindowController mainController() { return mainController; }
@@ -590,7 +675,121 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
     public DownloadManagerController downloadController() { return downloadController; }
     public SettingsController settingsController() { return settingsController; }
     public MediaByteCache sharedMediaCache() { return sharedMediaCache; }
+    public ReadmeRepository readmeRepository() { return readmeRepository; }
+    public GitHubTokenStateManager tokenStateManager() { return service.tokenStateManager(); }
     public Theme theme() { return theme; }
+
+    /**
+     * Unified user-triggered full cache clear: image-byte L1/disk/failure
+     * indexes, decoded-image L2, README preview content cache, market catalog
+     * cache and README in-flight dedup index. Runs on a dedicated daemon worker
+     * and leaves the shared cache instance, executors and HTTP infrastructure alive.
+     */
+    public CompletableFuture<CacheClearResult> clearAllCaches() {
+        if (closed) {
+            return CompletableFuture.completedFuture(CacheClearResult.failure("插件已关闭，无法清理缓存"));
+        }
+        if (!cacheClearInFlight.compareAndSet(false, true)) {
+            return CompletableFuture.completedFuture(CacheClearResult.inProgress());
+        }
+        CompletableFuture<CacheClearResult> result = new CompletableFuture<>();
+        try {
+            cacheClearExecutor.execute(() -> {
+                CacheClearResult finalResult;
+                try {
+                    Path dataDir = service.paths() != null ? service.paths().dataDir : null;
+                    MediaByteCache.ClearReport mediaReport = sharedMediaCache.clearAllCaches(dataDir);
+
+                    boolean readmeIndexOk = true;
+                    String readmeIndexError = "";
+                    try {
+                        readmeRepository.clearCache();
+                    } catch (Throwable ex) {
+                        readmeIndexOk = false;
+                        readmeIndexError = ex.getClass().getSimpleName() + ": " + ex.getMessage();
+                    }
+
+                    boolean decodedOk = true;
+                    int decodedRemoved = 0;
+                    String decodedError = "";
+                    try {
+                        Class<?> loaderClass = Class.forName("dev.saltupdater.ui.compose.ComposeMediaLoader");
+                        Object removed = loaderClass.getMethod("clearDecodedCache").invoke(null);
+                        if (removed instanceof Number) decodedRemoved = Math.max(0, ((Number) removed).intValue());
+                    } catch (Throwable ex) {
+                        Throwable cause = ex instanceof java.lang.reflect.InvocationTargetException
+                                && ((java.lang.reflect.InvocationTargetException) ex).getCause() != null
+                                ? ((java.lang.reflect.InvocationTargetException) ex).getCause() : ex;
+                        decodedOk = false;
+                        decodedError = cause.getClass().getSimpleName() + ": " + cause.getMessage();
+                    }
+
+                    boolean contentOk = true;
+                    int contentRemoved = 0;
+                    String contentError = "";
+                    try {
+                        contentRemoved = ReadmePreviewCache.clear();
+                    } catch (Throwable ex) {
+                        contentOk = false;
+                        contentError = ex.getClass().getSimpleName() + ": " + ex.getMessage();
+                    }
+
+                    boolean marketOk = true;
+                    String marketError = "";
+                    try {
+                        if (marketLoadedOnce.get()) {
+                            marketController.clearCatalogCacheAndRefresh();
+                        } else {
+                            marketController.clearCatalogCache();
+                        }
+                    } catch (Throwable ex) {
+                        marketOk = false;
+                        marketError = ex.getClass().getSimpleName() + ": " + ex.getMessage();
+                    }
+
+                    boolean success = mediaReport.success() && readmeIndexOk && decodedOk && contentOk && marketOk;
+                    if (success) {
+                        finalResult = CacheClearResult.success(
+                                mediaReport.deletedFiles(),
+                                mediaReport.memoryEntriesCleared(),
+                                decodedRemoved,
+                                contentRemoved
+                        );
+                        Log.info("[CACHE] 用户清理缓存完成: memory=" + mediaReport.memoryEntriesCleared()
+                                + " diskDeleted=" + mediaReport.deletedFiles()
+                                + " decoded=" + decodedRemoved
+                                + " content=" + contentRemoved);
+                    } else {
+                        StringBuilder detail = new StringBuilder(mediaReport.detail());
+                        if (!readmeIndexOk) detail.append("; README in-flight index: ").append(readmeIndexError);
+                        if (!decodedOk) detail.append("; 图片解码缓存: ").append(decodedError);
+                        if (!contentOk) detail.append("; README 内容缓存: ").append(contentError);
+                        if (!marketOk) detail.append("; 市场列表缓存: ").append(marketError);
+                        finalResult = CacheClearResult.failed(
+                                detail.toString(),
+                                mediaReport.deletedFiles(),
+                                mediaReport.failedFiles() + mediaReport.skippedEntries(),
+                                mediaReport.memoryEntriesCleared(),
+                                decodedRemoved,
+                                contentRemoved
+                        );
+                        Log.warn("[CACHE] 用户清理缓存未完全完成: " + detail);
+                    }
+                } catch (Throwable ex) {
+                    finalResult = CacheClearResult.failure(
+                            "缓存清理异常: " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
+                    Log.warn("[CACHE] 用户清理缓存异常: " + ex);
+                } finally {
+                    cacheClearInFlight.set(false);
+                }
+                result.complete(finalResult);
+            });
+        } catch (RuntimeException rejected) {
+            cacheClearInFlight.set(false);
+            result.complete(CacheClearResult.failure("缓存清理线程不可用: " + rejected.getMessage()));
+        }
+        return result;
+    }
 
     public int routerInvocationCount(String key) {
         AtomicInteger counter = routerCalls.get(key);
@@ -643,6 +842,7 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                     mainController.setWindowVisible(false);
                     mainWindow = null;
                     userEnteredPluginCenter = false;
+                    cancelPendingGreetingRecheck();
                     festivalManager.onMainWindowClosed(closing);
                     solarTermManager.onMainWindowClosed(closing);
                 },
@@ -770,6 +970,12 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
     /** Production entrypoint for Settings routed through SettingsWindowRouter. */
     public Window openSettings() {
         if (closed) return null;
+        if (mainWindow != null) {
+            userEnteredPluginCenter = true;
+        }
+        // Refresh backup count/size before showing the window. This only touches backup
+        // statistics and never rewrites the user's uncommitted settings draft.
+        settingsController.refreshBackupStats();
         SettingsWindowRouter.Mode mode = SettingsWindowRouter.defaultMode();
         recordRouterCall("settings");
         Log.info("ProductionWindowCoordinator.openSettings -> SettingsWindowRouter mode=" + mode);
@@ -777,7 +983,10 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                 ownerFrame(),
                 theme,
                 settingsController,
-                () -> mainController.markSubWindowClosed("settings"),
+                () -> {
+                    mainController.markSubWindowClosed("settings");
+                    onSettingsSubWindowClosed("settings");
+                },
                 err -> Log.warn("SettingsWindowRouter 打开 Compose 失败: " + err)
         );
         if (opened != null) {
@@ -789,6 +998,7 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
     /** Production entrypoint for Download Manager routed through DownloadWindowRouter. */
     public Window openDownloadManager() {
         if (closed) return null;
+        reconcilePendingPermissionTasks();
         DownloadWindowRouter.Mode mode = DownloadWindowRouter.defaultMode();
         recordRouterCall("download");
         Log.info("ProductionWindowCoordinator.openDownloadManager -> DownloadWindowRouter mode=" + mode
@@ -931,24 +1141,145 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
     }
 
     public void refreshRowsFromService() {
+        long gen = marketController.nextInstalledSyncGeneration();
         try {
             service.refresh();
         } catch (Throwable failure) {
             Log.warn("刷新本地模组列表失败: " + failure.getMessage());
         }
-        syncAllFromService();
+        try {
+            if (settingsController != null) {
+                settingsController.refreshBackupStats();
+            }
+        } catch (Throwable failure) {
+            Log.warn("刷新备份统计失败: " + failure.getMessage());
+        }
+        syncAllFromService(gen);
     }
 
     private void syncAllFromService() {
+        syncAllFromService(marketController.nextInstalledSyncGeneration());
+    }
+
+    private void syncAllFromService(long syncGeneration) {
         List<ModRow> rows = service.rows();
-        installedController.setRows(rows);
-        marketController.syncInstalledRows(rows);
+        Map<String, dev.saltupdater.host.NativePluginImportAdapter.HostPluginRuntimeInfo> hostRuntime =
+                activeNativeImportAdapter().queryAllLoadedPlugins();
+        installedController.setRows(rows, false);
+        marketController.syncInstalledRows(rows, hostRuntime, syncGeneration);
         if (detailController.state().plugin == null && !rows.isEmpty()) {
             detailController.selectRow(rows.get(0));
         } else {
             detailController.refreshSelected();
         }
         downloadController.onStructuralOrTerminalChange();
+        mainController.setPendingRestarts(service.pendingRestarts());
+    }
+
+    private String updateMarketDownloadTaskTerminalState(
+            UpdateService.PreparedNativeImport prepared,
+            ModRow.Status terminalStatus,
+            String message,
+            dev.saltupdater.core.UpdateError error) {
+        if (prepared == null) return "";
+        String slugName = "";
+        if (prepared.repoUrl() != null && !prepared.repoUrl().isBlank()) {
+            String slug = extractRepoSlug(prepared.repoUrl());
+            int slash = slug.indexOf('/');
+            slugName = slash >= 0 ? slug.substring(slash + 1) : slug;
+        }
+        String matchedTaskId = "";
+        for (ModRow task : downloadTasks) {
+            if (task == null || task.mod == null) continue;
+            boolean matches = prepared.pluginId().equalsIgnoreCase(task.mod.id)
+                    || ("market." + prepared.name()).equalsIgnoreCase(task.mod.id)
+                    || (!slugName.isEmpty() && ("market." + slugName).equalsIgnoreCase(task.mod.id));
+            if (matches) {
+                task.mutate(r -> {
+                    r.lastActivity = ModRow.ActivitySource.INSTALL;
+                    r.status = terminalStatus;
+                    if (terminalStatus == ModRow.Status.INSTALLED) {
+                        r.percent = 100;
+                    }
+                    r.bytesPerSecond = 0;
+                    r.message = message;
+                    r.error = error;
+                });
+                downloadDetails.put(task, message);
+                matchedTaskId = task.mod.id;
+            }
+        }
+        return matchedTaskId;
+    }
+
+    /**
+     * Triggers host native permission authorization navigation ({@code ScreenRoute.EnableMod})
+     * for an already-imported plugin without ever re-downloading or re-importing it.
+     */
+    public void triggerPermissionAuthorization(String taskId, String pluginId, boolean autoTriggered) {
+        if (closed || pluginId == null || pluginId.isBlank()) {
+            return;
+        }
+        String effectiveTaskId = (taskId != null && !taskId.isBlank()) ? taskId : pluginId;
+        // Re-check live PF4J state first: if already STARTED, reconcile immediately instead of re-opening UI
+        dev.saltupdater.host.NativePluginImportAdapter.HostPluginRuntimeInfo live =
+                activeNativeImportAdapter().queryPluginRuntime(pluginId);
+        if (live != null && live.state() == org.pf4j.PluginState.STARTED) {
+            reconcilePendingPermissionTasks();
+            return;
+        }
+
+        downloadController.markAuthorizing(effectiveTaskId, pluginId, "正在打开 Salt Player 权限授权页面…");
+        dev.saltupdater.host.HostNavigationBridge bridge = resolveNativeImportBridge();
+        if (bridge == null) {
+            String reason = "宿主原生导航桥接未就绪（请在 Salt Player「设置 -> 模组管理」中手动启用该插件）";
+            Log.warn("[NativeImport] 权限页跳转失败 (" + (autoTriggered ? "auto" : "manual")
+                    + "): pluginId=" + pluginId + " reason=" + reason);
+            downloadController.markAuthorizationNavigationFailed(effectiveTaskId, reason);
+            mainController.showNotice("无法自动打开授权页面：" + reason);
+            if (!autoTriggered) {
+                Host.toast("无法打开宿主授权页面：" + reason, Host.ToastType.WARNING);
+            }
+            return;
+        }
+
+        bridge.openEnableModOrFallback(
+                pluginId,
+                () -> {
+                    dismissDetailPopupIfOpen();
+                    downloadController.markAuthorizing(
+                            effectiveTaskId, pluginId,
+                            "已打开 Salt Player 权限页面，请在宿主中完成授权；授权后返回插件中心将自动同步状态");
+                    Log.info("[NativeImport] 已打开宿主权限授权页 (" + (autoTriggered ? "auto" : "manual")
+                            + "): pluginId=" + pluginId);
+                },
+                reason -> {
+                    String safeReason = (reason == null || reason.isBlank()) ? "未知原因" : reason;
+                    Log.warn("[NativeImport] 权限页跳转回退 (" + (autoTriggered ? "auto" : "manual")
+                            + "): pluginId=" + pluginId + " reason=" + safeReason);
+                    downloadController.markAuthorizationNavigationFailed(effectiveTaskId, safeReason);
+                    mainController.showNotice("自动跳转授权页失败：" + safeReason + "，可在下载管理点击「前往授权」重试");
+                    Host.toast("打开授权页失败：" + safeReason, Host.ToastType.WARNING);
+                }
+        );
+    }
+
+    /**
+     * Re-queries real host PF4J PluginState for all tasks waiting/authorizing permission
+     * (attempting safe enable if permissions were granted while plugin remained DISABLED)
+     * and refreshes Installed + Market + Download Manager snapshots when any task changes.
+     */
+    public int reconcilePendingPermissionTasks() {
+        if (closed) return 0;
+        int changed = downloadController.reconcilePermissionStates(true);
+        if (changed > 0) {
+            try {
+                service.refresh();
+            } catch (Throwable ignored) {
+            }
+            syncAllFromService();
+        }
+        return changed;
     }
 
     private void handleRowChanged(ModRow row) {
@@ -977,13 +1308,68 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
         );
     }
 
-    private static void openModFolder(ModRow row) {
-        if (row == null || row.mod == null) return;
-        if (row.mod.installDir != null) {
-            DesktopUtil.openFolder(row.mod.installDir);
-        } else if (row.mod.packageFile != null && row.mod.packageFile.getParent() != null) {
-            DesktopUtil.openFolder(row.mod.packageFile.getParent());
+    private void openPlugin(ModRow row) {
+        if (row == null || row.mod == null) {
+            return;
         }
+        String pluginId = row.mod.id;
+        dev.saltupdater.host.HostNavigationBridge.OpenTarget target =
+                dev.saltupdater.host.HostNavigationBridge.selectOpenTarget(row.mod);
+        String targetRoute = target == dev.saltupdater.host.HostNavigationBridge.OpenTarget.MOD_CONFIG
+                ? "ScreenRoute.ModConfigContent(" + pluginId + ")"
+                : "ScreenRoute.ModManagement";
+        Log.info("[HostNav] 打开插件导航决策: pluginId=" + pluginId
+                + " enabled=" + row.mod.enabled
+                + " hasConfig=" + row.mod.hasConfig
+                + " target=" + targetRoute);
+        dev.saltupdater.MainPlugin plugin = dev.saltupdater.MainPlugin.get();
+        dev.saltupdater.host.HostNavigationBridge bridge = plugin != null ? plugin.hostNavigationBridge() : null;
+        if (bridge == null) {
+            fallbackOpenModFolder(row, "宿主导航桥接未就绪");
+            return;
+        }
+        Runnable onSuccess = () -> {
+            Window detailWin = lastOpenedWindows.get("detail");
+            if (detailWin != null && detailWin.isDisplayable() && detailWin.isVisible()) {
+                try {
+                    detailWin.dispose();
+                } catch (Throwable ignored) {
+                    // Best-effort hide detail popup so host window is unobstructed.
+                }
+            }
+        };
+        if (target == dev.saltupdater.host.HostNavigationBridge.OpenTarget.MOD_CONFIG) {
+            bridge.openPluginConfigOrFallback(
+                    pluginId,
+                    onSuccess,
+                    reason -> fallbackOpenModFolder(row, reason)
+            );
+        } else {
+            bridge.openModManagementOrFallback(
+                    onSuccess,
+                    reason -> fallbackOpenModFolder(row, reason)
+            );
+        }
+    }
+
+    private void fallbackOpenModFolder(ModRow row, String reason) {
+        Log.info("[HostNav] 打开插件回退至目录: pluginId=" + (row.mod != null ? row.mod.id : "null")
+                + " reason=" + reason);
+        FileExplorerService.OpenResult res = openModFolder(row);
+        if (res != null && res.success()) {
+            Host.toast("当前环境无法直接打开宿主原生页面，已打开插件安装目录", Host.ToastType.WARNING);
+        }
+    }
+
+    private FileExplorerService.OpenResult openModFolder(ModRow row) {
+        if (row == null || row.mod == null) {
+            return FileExplorerService.OpenResult.fail(
+                    FileExplorerService.Outcome.INVALID_PATH, null, "插件目录信息缺失", null);
+        }
+        Path target = row.mod.installDir != null
+                ? row.mod.installDir
+                : (row.mod.packageFile != null ? row.mod.packageFile.getParent() : null);
+        return FileExplorerService.openExisting(target, service.paths(), "插件安装目录");
     }
 
     private void trackDownload(ModRow row, String detail) {
@@ -1004,15 +1390,660 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                     + (row.error != null ? " errCode=" + row.error.code() : ""));
         }
         downloadController.onStructuralOrTerminalChange();
+        mainController.setPendingRestarts(service.pendingRestarts());
     }
 
     /**
-     * Exact 1.8.1 Market GitHub installation workflow (latest or selected historical Release):
-     * confirm("从 GitHub 安装插件") -> askRestart -> service.installFromRepo(item, selectedRelease) ->
-     * record repo mapping -> DIRECT(restart or toast) / DEFERRED(exitForDeferredInstall or info) / FAILED(showError).
+     * Market GitHub installation workflow (latest or selected historical Release):
+     * - For brand-new plugins when native host navigation is available: downloads & validates into
+     *   physical imports dir, copies full path to clipboard, opens native ModManagement (mutually
+     *   exclusive with InstallService.installNew and never writes PendingRestartStore).
+     * - Otherwise (updates or host navigation unavailable): runs existing 2.1.5 disk install flow.
      */
     public CompletableFuture<Void> installMarketRepoWithPrompts(GitHubRepoItem item) {
         return installMarketRepoWithPrompts(item, null);
+    }
+
+    public void setNativeImportCollaboratorsForTest(
+            dev.saltupdater.host.HostNavigationBridge bridgeOverride,
+            java.util.function.Function<java.nio.file.Path, DesktopUtil.ClipboardResult> clipboardCopier) {
+        this.nativeImportBridgeOverride = bridgeOverride;
+        this.nativeImportClipboardCopier = clipboardCopier != null ? clipboardCopier : DesktopUtil::copyPathToClipboard;
+    }
+
+    public void setNativeImportAdapterForTest(dev.saltupdater.host.NativePluginImportAdapter adapterOverride) {
+        this.nativeImportAdapterOverride = adapterOverride;
+    }
+
+    public void setNativeUpdateAdapterForTest(dev.saltupdater.host.NativePluginUpdateAdapter adapterOverride) {
+        this.nativeUpdateAdapterOverride = adapterOverride;
+    }
+
+    public void setHotUpdateGuardStoreForTest(dev.saltupdater.host.HotUpdateGuardStore guardStoreOverride) {
+        this.hotUpdateGuardStoreOverride = guardStoreOverride;
+    }
+
+    private dev.saltupdater.host.HotUpdateGuardStore activeHotUpdateGuardStore() {
+        dev.saltupdater.host.HotUpdateGuardStore override = hotUpdateGuardStoreOverride;
+        return override != null ? override : defaultHotUpdateGuardStore;
+    }
+
+    private dev.saltupdater.host.NativePluginImportAdapter activeNativeImportAdapter() {
+        dev.saltupdater.host.NativePluginImportAdapter override = nativeImportAdapterOverride;
+        return override != null ? override : defaultNativeImportAdapter;
+    }
+
+    private dev.saltupdater.host.NativePluginUpdateAdapter activeNativeUpdateAdapter() {
+        dev.saltupdater.host.NativePluginUpdateAdapter override = nativeUpdateAdapterOverride;
+        return override != null ? override : defaultNativeUpdateAdapter;
+    }
+
+    /**
+     * State-based update policy for an already-downloaded {@link ModRow}:
+     * <ol>
+     *   <li>{@code dev.saltupdater} self-update: ALWAYS delegates to existing {@code service.install} ({@code deferForSelf}).</li>
+     *   <li>Unloaded plugin: safe disk replace via {@code service.install} (DIRECT).</li>
+     *   <li>Loaded plugin (STARTED or DISABLED): attempts {@link dev.saltupdater.host.NativePluginUpdateAdapter}
+     *       with preserved backup; falls back cleanly to {@code service.install} (DEFERRED/DIRECT) if
+     *       unsupported, file-locked, or has dependent plugins.</li>
+     * </ol>
+     */
+    public CompletableFuture<dev.saltupdater.host.NativePluginUpdateAdapter.UpdateOutcome> executeStateBasedUpdate(ModRow row) {
+        if (closed || row == null || row.mod == null || row.downloaded == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        String pluginId = row.mod.id;
+        // Policy 5: dev.saltupdater self-update ALWAYS uses existing deferForSelf()
+        if (service.paths() != null && service.paths().isSelf(pluginId)) {
+            return service.install(row, serviceListener).thenApply(v -> null);
+        }
+        dev.saltupdater.host.NativePluginUpdateAdapter adapter = activeNativeUpdateAdapter();
+        if (!adapter.isSupported() || !adapter.isPluginLoaded(pluginId)) {
+            // Policy 1 (not loaded) or Policy 4 (unsupported host) -> existing disk / DEFERRED flow
+            return service.install(row, serviceListener).thenApply(v -> null);
+        }
+
+        // F-06: Plugin-level hot-update mutex BEFORE creating any guard backup so duplicate clicks
+        // never create redundant backups or false ROLLBACK_FAILED entries.
+        if (!activeHotUpdatePluginIds.add(pluginId)) {
+            Log.warn("[HotUpdate] 忽略同一插件并发重复热更新请求（未创建冗余备份）: pluginId=" + pluginId);
+            return CompletableFuture.completedFuture(new dev.saltupdater.host.NativePluginUpdateAdapter.UpdateOutcome(
+                    dev.saltupdater.host.NativePluginUpdateAdapter.Status.CONCURRENT_IN_PROGRESS,
+                    pluginId,
+                    row.mod.version == null ? "" : row.mod.version,
+                    row.mod.version == null ? "" : row.mod.version,
+                    adapter.queryPluginState(pluginId),
+                    false,
+                    "该插件正在执行热更新，请稍候",
+                    null));
+        }
+
+        // P1: Strictly require a verified rollback backup (BackupStatus.CREATED) BEFORE invoking host hot-update.
+        // Regardless of STARTED or DISABLED state, if old package record is missing, file is missing,
+        // path is invalid, or backup copy fails, refuse hot-update and fall back to service.install().
+        String oldVer = row.mod.version == null ? "" : row.mod.version;
+        String targetVer = row.release != null ? row.release.displayVersion() : "";
+        String taskId = "hu-" + System.currentTimeMillis() + "-" + java.util.UUID.randomUUID().toString().substring(0, 6);
+        activeHotUpdateTaskIds.add(taskId);
+        dev.saltupdater.host.HotUpdateGuardStore guardStore = activeHotUpdateGuardStore();
+        dev.saltupdater.host.HotUpdateGuardStore.BackupResult backupRes;
+        try {
+            backupRes = preserveOldPackageBackupForHotUpdate(row, targetVer, guardStore, taskId);
+        } catch (Throwable prepErr) {
+            activeHotUpdateTaskIds.remove(taskId);
+            activeHotUpdatePluginIds.remove(pluginId);
+            throw prepErr;
+        }
+        if (!backupRes.allowsHotUpdate()) {
+            activeHotUpdateTaskIds.remove(taskId);
+            activeHotUpdatePluginIds.remove(pluginId);
+            Log.warn("[HotUpdate] 拒绝无旧版回滚备份的热更新，转入传统/延迟安装: taskId=" + taskId
+                    + " pluginId=" + pluginId
+                    + " oldVer=" + oldVer + " targetVer=" + targetVer
+                    + " backupStatus=" + backupRes.status() + " detail=" + backupRes.detail());
+            return service.install(row, serviceListener).thenApply(v -> null);
+        }
+        Path oldBackup = backupRes.backupFile();
+        row.mutate(r -> {
+            r.lastActivity = ModRow.ActivitySource.INSTALL;
+            r.status = ModRow.Status.INSTALLING;
+            r.message = "正在执行原生热更新…";
+            r.error = null;
+        });
+        syncAllFromService();
+
+        java.util.function.Consumer<dev.saltupdater.host.NativePluginUpdateAdapter.UpdateOutcome> lateCompletion =
+                lateOutcome -> {
+                    try {
+                        persistHotUpdateGuardState(guardStore, backupRes, pluginId, oldVer, targetVer, lateOutcome, true);
+                    } finally {
+                        // A-01: Release BOTH taskId and plugin-level mutex only after background task truly finishes!
+                        activeHotUpdateTaskIds.remove(taskId);
+                        activeHotUpdatePluginIds.remove(pluginId);
+                    }
+                };
+
+        return CompletableFuture.supplyAsync(() ->
+                        adapter.hotUpdate(pluginId, row.downloaded, targetVer, oldBackup, lateCompletion))
+                .handle((outcome, asyncErr) -> {
+                    if (asyncErr != null) {
+                        Throwable root = asyncErr.getCause() != null ? asyncErr.getCause() : asyncErr;
+                        return new dev.saltupdater.host.NativePluginUpdateAdapter.UpdateOutcome(
+                                dev.saltupdater.host.NativePluginUpdateAdapter.Status.UPDATE_FAILED,
+                                pluginId, oldVer, oldVer, null, false,
+                                "热更新执行异常: " + root.getMessage(), root);
+                    }
+                    return outcome;
+                })
+                .thenCompose(outcome -> {
+                    boolean timedOut = outcome != null
+                            && outcome.status() == dev.saltupdater.host.NativePluginUpdateAdapter.Status.TIMEOUT;
+                    try {
+                        // F-04 & F-03: ALWAYS persist guard state INDEPENDENT of UI window `closed` state!
+                        // For TIMEOUT, keep IN_PROGRESS protected (never mark SUCCEEDED, never cleanupSafe).
+                        persistHotUpdateGuardState(guardStore, backupRes, pluginId, oldVer, targetVer, outcome, false);
+                    } finally {
+                        if (!timedOut) {
+                            activeHotUpdateTaskIds.remove(taskId);
+                            activeHotUpdatePluginIds.remove(pluginId);
+                        }
+                        // A-01: When timedOut == true, keep activeHotUpdatePluginIds and activeHotUpdateTaskIds
+                        // held until lateCompletion fires on real background task exit!
+                    }
+                    if (closed || outcome == null) {
+                        return CompletableFuture.completedFuture(outcome);
+                    }
+                    if (outcome.shouldFallbackToDiskOrDeferred()) {
+                        Log.info("[HotUpdate] 回退至传统磁盘/延迟安装流程: pluginId=" + pluginId
+                                + " status=" + outcome.status() + " detail=" + outcome.detail());
+                        return service.install(row, serviceListener).thenApply(v -> outcome);
+                    }
+                    switch (outcome.status()) {
+                        case UPDATED_AND_STARTED -> {
+                            if (service.pendingRestartStore() != null) {
+                                service.pendingRestartStore().remove(pluginId);
+                            }
+                            row.mutate(r -> {
+                                r.lastActivity = ModRow.ActivitySource.INSTALL;
+                                r.status = ModRow.Status.INSTALLED;
+                                r.message = "已热更新至 " + outcome.currentVersion() + " 并自动启用";
+                                r.error = null;
+                            });
+                            service.refresh();
+                            long gen = marketController.recordHostInstallOutcome(
+                                    row.repoUrl, row.mod.displayName(), outcome.currentVersion(),
+                                    MarketItemSnapshot.InstallStatus.INSTALLED_STARTED, "");
+                            syncAllFromService(gen);
+                            String notice = row.mod.displayName() + " 已热更新至 " + outcome.currentVersion() + "，无需重启 Salt Player";
+                            mainController.showNotice(notice);
+                            Host.toast(notice, Host.ToastType.SUCCESS);
+                            return CompletableFuture.completedFuture(outcome);
+                        }
+                        case UPDATED_DISABLED -> {
+                            if (service.pendingRestartStore() != null) {
+                                service.pendingRestartStore().remove(pluginId);
+                            }
+                            row.mutate(r -> {
+                                r.lastActivity = ModRow.ActivitySource.INSTALL;
+                                r.status = ModRow.Status.INSTALLED;
+                                r.message = "已热更新至 " + outcome.currentVersion() + "（保持未启用状态）";
+                                r.error = null;
+                            });
+                            service.refresh();
+                            long gen = marketController.recordHostInstallOutcome(
+                                    row.repoUrl, row.mod.displayName(), outcome.currentVersion(),
+                                    MarketItemSnapshot.InstallStatus.INSTALLED_DISABLED, "");
+                            syncAllFromService(gen);
+                            String notice = row.mod.displayName() + " 已热更新至 " + outcome.currentVersion() + "（未启用）";
+                            mainController.showNotice(notice);
+                            Host.toast(notice, Host.ToastType.SUCCESS);
+                            return CompletableFuture.completedFuture(outcome);
+                        }
+                        case UPDATED_REQUIRES_PERMISSION -> {
+                            if (service.pendingRestartStore() != null) {
+                                service.pendingRestartStore().remove(pluginId);
+                            }
+                            row.mutate(r -> {
+                                r.lastActivity = ModRow.ActivitySource.INSTALL;
+                                r.status = ModRow.Status.INSTALLED;
+                                r.percent = 100;
+                                r.message = "已更新至 " + outcome.currentVersion() + "，等待宿主权限授权";
+                                r.error = null;
+                            });
+                            trackDownload(row, "已更新至 " + outcome.currentVersion() + "，等待宿主权限授权");
+                            downloadController.markWaitingPermission(
+                                    row.mod.id, pluginId, "已更新至 " + outcome.currentVersion() + "，等待宿主权限授权");
+                            service.refresh();
+                            long gen = marketController.recordHostInstallOutcome(
+                                    row.repoUrl, row.mod.displayName(), outcome.currentVersion(),
+                                    MarketItemSnapshot.InstallStatus.INSTALLED_DISABLED, "等待宿主权限授权");
+                            syncAllFromService(gen);
+                            String notice = row.mod.displayName() + " 已更新，请完成宿主权限授权。";
+                            mainController.showNotice(notice);
+                            Host.toast(notice, Host.ToastType.WARNING);
+                            triggerPermissionAuthorization(row.mod.id, pluginId, true);
+                            return CompletableFuture.completedFuture(outcome);
+                        }
+                        case TIMEOUT -> {
+                            dev.saltupdater.core.UpdateError err = dev.saltupdater.core.UpdateError.of(
+                                    "HOT-UPDATE-TIMEOUT",
+                                    outcome.detail(),
+                                    "后台更新任务可能仍在执行，已永久保留旧版本备份（IN_PROGRESS），请勿手动删除备份目录。",
+                                    outcome.cause());
+                            row.mutate(r -> {
+                                r.lastActivity = ModRow.ActivitySource.INSTALL;
+                                r.status = ModRow.Status.ERROR;
+                                r.message = outcome.detail();
+                                r.error = err;
+                            });
+                            service.refresh();
+                            syncAllFromService();
+                            return CompletableFuture.completedFuture(outcome);
+                        }
+                        default -> {
+                            // UPDATE_FAILED_ROLLED_BACK / START_FAILED_ROLLED_BACK / UPDATE_FAILED / START_FAILED / STEAM_MANAGED / CONCURRENT
+                            dev.saltupdater.core.UpdateError err = dev.saltupdater.core.UpdateError.of(
+                                    "HOT-UPDATE-" + outcome.status().name(),
+                                    outcome.detail(),
+                                    outcome.rolledBack()
+                                            ? "已自动回滚并保留旧版本备份，请检查新版本兼容性后再试。"
+                                            : "已永久保留旧版本备份，请勿手动删除备份目录，可稍后重试或改用重启更新。",
+                                    outcome.cause());
+                            row.mutate(r -> {
+                                r.lastActivity = ModRow.ActivitySource.INSTALL;
+                                r.status = ModRow.Status.ERROR;
+                                r.message = outcome.detail();
+                                r.error = err;
+                            });
+                            service.refresh();
+                            syncAllFromService();
+                            return CompletableFuture.completedFuture(outcome);
+                        }
+                    }
+                });
+    }
+
+    /**
+     * Read-only diagnostic scan of {@code backups/hot-update-guard/} for orphaned or failed backups,
+     * fusing on-disk versions with live PF4J runtime version and {@code STARTED} state (A-03).
+     */
+    public java.util.List<dev.saltupdater.host.HotUpdateGuardStore.BackupDiagnosis> diagnoseHotUpdateGuardBackups() {
+        dev.saltupdater.host.HotUpdateGuardStore guardStore = activeHotUpdateGuardStore();
+        if (guardStore == null) {
+            return java.util.List.of();
+        }
+        java.util.Map<String, String> diskVersions = new java.util.HashMap<>();
+        java.util.Set<String> candidateIds = new java.util.HashSet<>();
+        for (ModRow r : service.rows()) {
+            if (r != null && r.mod != null && r.mod.id != null) {
+                candidateIds.add(r.mod.id);
+                if (r.mod.version != null) {
+                    diskVersions.put(r.mod.id, r.mod.version);
+                }
+            }
+        }
+        for (dev.saltupdater.host.HotUpdateGuardStore.GuardEntry ge : guardStore.listEntries()) {
+            if (ge != null && ge.pluginId() != null && !ge.pluginId().isBlank()) {
+                candidateIds.add(ge.pluginId());
+            }
+        }
+        java.util.Map<String, dev.saltupdater.host.HotUpdateGuardStore.RuntimePluginStatus> runtimeStatuses =
+                new java.util.HashMap<>();
+        dev.saltupdater.host.NativePluginUpdateAdapter adapter = activeNativeUpdateAdapter();
+        if (adapter != null) {
+            for (String id : candidateIds) {
+                try {
+                    org.pf4j.PluginState st = adapter.queryPluginState(id);
+                    String rtVer = adapter.queryPluginVersion(id);
+                    if (st != null || (rtVer != null && !rtVer.isBlank())) {
+                        runtimeStatuses.put(id, new dev.saltupdater.host.HotUpdateGuardStore.RuntimePluginStatus(
+                                rtVer, st == org.pf4j.PluginState.STARTED));
+                    }
+                } catch (Throwable ignored) {
+                    // A-03: Degrade safely on PF4J query error -> unknown runtime state -> conservative diagnosis.
+                }
+            }
+        }
+        return guardStore.diagnoseBackups(
+                ProcessHandle.current().pid(),
+                dev.saltupdater.core.PendingRestartStore.currentHostStartTimeMs(),
+                java.util.Set.copyOf(activeHotUpdateTaskIds),
+                diskVersions,
+                runtimeStatuses);
+    }
+
+    /**
+     * Persists {@link dev.saltupdater.host.HotUpdateGuardStore.GuardState} independently of UI window
+     * lifecycle. Strictly protects {@code TIMEOUT} as {@code IN_PROGRESS} without triggering cleanup.
+     */
+    private static void persistHotUpdateGuardState(
+            dev.saltupdater.host.HotUpdateGuardStore guardStore,
+            dev.saltupdater.host.HotUpdateGuardStore.BackupResult backupRes,
+            String pluginId,
+            String oldVersion,
+            String targetVersion,
+            dev.saltupdater.host.NativePluginUpdateAdapter.UpdateOutcome outcome,
+            boolean fromLateCompletion) {
+        if (guardStore == null || backupRes == null || backupRes.backupFile() == null) {
+            return;
+        }
+        if (outcome == null) {
+            guardStore.updateState(backupRes, pluginId, oldVersion, targetVersion,
+                    dev.saltupdater.host.HotUpdateGuardStore.GuardState.ROLLBACK_FAILED);
+            return;
+        }
+        switch (outcome.status()) {
+            case TIMEOUT -> {
+                // F-03: NEVER mark TIMEOUT as SUCCEEDED and NEVER run cleanupSafe()!
+                // Keep IN_PROGRESS so the backup remains protected while background state is unknown.
+                Log.warn("[HotUpdate] 热更新超时，保持守护备份 IN_PROGRESS 保护状态，不触发清理: pluginId=" + pluginId);
+            }
+            case UPDATED_AND_STARTED, UPDATED_DISABLED, UPDATED_REQUIRES_PERMISSION -> {
+                guardStore.updateState(backupRes, pluginId, oldVersion, targetVersion,
+                        dev.saltupdater.host.HotUpdateGuardStore.GuardState.SUCCEEDED);
+                guardStore.cleanupSafe(System.currentTimeMillis());
+                if (fromLateCompletion) {
+                    Log.info("[HotUpdate] 超时后后台任务最终成功，已将守护备份更新为 SUCCEEDED: pluginId=" + pluginId);
+                }
+            }
+            case SELF_UPDATE_PROTECTED, NOT_LOADED, HAS_DEPENDENTS, NATIVE_DLL_DEFERRED,
+                    FILE_LOCKED_OR_RESTART_REQUIRED, UNSUPPORTED_HOST, SIGNATURE_MISMATCH,
+                    MANAGER_UNAVAILABLE, STEAM_MANAGED, CONCURRENT_IN_PROGRESS -> {
+                guardStore.updateState(backupRes, pluginId, oldVersion, targetVersion,
+                        dev.saltupdater.host.HotUpdateGuardStore.GuardState.SUCCEEDED);
+                guardStore.cleanupSafe(System.currentTimeMillis());
+            }
+            default -> {
+                dev.saltupdater.host.HotUpdateGuardStore.GuardState finalGuardState =
+                        outcome.rolledBack()
+                                ? dev.saltupdater.host.HotUpdateGuardStore.GuardState.ROLLED_BACK
+                                : dev.saltupdater.host.HotUpdateGuardStore.GuardState.ROLLBACK_FAILED;
+                guardStore.updateState(backupRes, pluginId, oldVersion, targetVersion, finalGuardState);
+                if (fromLateCompletion) {
+                    Log.warn("[HotUpdate] 超时后后台任务最终失败，已更新守护备份状态=" + finalGuardState
+                            + " pluginId=" + pluginId);
+                }
+            }
+        }
+    }
+
+    private dev.saltupdater.host.HotUpdateGuardStore.BackupResult preserveOldPackageBackupForHotUpdate(
+            ModRow row,
+            String targetVersion,
+            dev.saltupdater.host.HotUpdateGuardStore guardStore,
+            String taskId) {
+        if (row == null || row.mod == null || row.mod.packageFile == null) {
+            return new dev.saltupdater.host.HotUpdateGuardStore.BackupResult(
+                    dev.saltupdater.host.HotUpdateGuardStore.BackupStatus.NO_OLD_PACKAGE_RECORD,
+                    null, null, "当前已安装插件缺少旧版本 .spmod 记录", null);
+        }
+        if (guardStore == null) {
+            return new dev.saltupdater.host.HotUpdateGuardStore.BackupResult(
+                    dev.saltupdater.host.HotUpdateGuardStore.BackupStatus.BACKUP_FAILED,
+                    null, null, "备份存储未初始化", null);
+        }
+        String hostVer = (service.paths() != null && service.paths().context != null)
+                ? service.paths().context.getSpwVersion() : "";
+        return guardStore.prepareBackup(row.mod.id, row.mod.version, targetVersion,
+                row.mod.packageFile, taskId, hostVer);
+    }
+
+    /**
+     * Executes automatic one-click hot import + load + enable via {@link dev.saltupdater.host.NativePluginImportAdapter}.
+     * Falls back cleanly to traditional disk install when the host version/fingerprint is unsupported.
+     */
+    public CompletableFuture<dev.saltupdater.host.NativePluginImportAdapter.ImportOutcome> executeAutoNativeImport(
+            UpdateService.PreparedNativeImport prepared) {
+        if (closed || prepared == null) {
+            return CompletableFuture.completedFuture(new dev.saltupdater.host.NativePluginImportAdapter.ImportOutcome(
+                    dev.saltupdater.host.NativePluginImportAdapter.Status.IMPORT_FAILED, "", null, "参数无效或窗口已关闭", null));
+        }
+        dev.saltupdater.host.NativePluginImportAdapter adapter = activeNativeImportAdapter();
+        return CompletableFuture.supplyAsync(() -> adapter.importAndEnable(prepared.pluginId(), prepared.logicalFile()))
+                .thenCompose(outcome -> {
+                    if (closed || outcome == null) {
+                        return CompletableFuture.completedFuture(outcome);
+                    }
+                    if (prepared.repoUrl() != null && !prepared.repoUrl().isBlank()
+                            && prepared.pluginId() != null && !prepared.pluginId().isBlank()) {
+                        service.repos().put(prepared.pluginId(), prepared.repoUrl());
+                    }
+                    switch (outcome.status()) {
+                        case IMPORTED_AND_STARTED -> {
+                            String matchedTaskId = updateMarketDownloadTaskTerminalState(
+                                    prepared, ModRow.Status.INSTALLED, "安装成功，已自动启用", null);
+                            if (!matchedTaskId.isEmpty()) {
+                                downloadController.markPermissionStarted(
+                                        matchedTaskId, prepared.pluginId(), "安装成功，已自动启用");
+                            }
+                            service.confirmNativeImportCompleted(prepared.pluginId());
+                            long gen = marketController.recordHostInstallOutcome(
+                                    prepared.repoUrl(), prepared.name(), prepared.version(),
+                                    MarketItemSnapshot.InstallStatus.INSTALLED_STARTED, "");
+                            syncAllFromService(gen);
+                            String msg = prepared.name() + " " + prepared.version() + " 安装成功，已自动启用。";
+                            mainController.showNotice("插件安装成功，已自动启用。");
+                            Host.toast(msg, Host.ToastType.SUCCESS);
+                            return CompletableFuture.completedFuture(outcome);
+                        }
+                        case REQUIRES_PERMISSION -> {
+                            String matchedTaskId = updateMarketDownloadTaskTerminalState(
+                                    prepared, ModRow.Status.INSTALLED, "已导入，等待宿主权限授权", null);
+                            if (matchedTaskId.isEmpty()) {
+                                dev.saltupdater.core.ModInfo trackedInfo = new dev.saltupdater.core.ModInfo(
+                                        prepared.pluginId(), prepared.name(), prepared.version(),
+                                        "", "", prepared.repoUrl(), prepared.pluginId(),
+                                        null, prepared.logicalFile(), false, false);
+                                ModRow permRow = new ModRow(trackedInfo);
+                                permRow.lastActivity = ModRow.ActivitySource.INSTALL;
+                                permRow.status = ModRow.Status.INSTALLED;
+                                permRow.percent = 100;
+                                permRow.message = "已导入，等待宿主权限授权";
+                                trackDownload(permRow, "已导入，等待宿主权限授权");
+                                matchedTaskId = prepared.pluginId();
+                            }
+                            downloadController.markWaitingPermission(
+                                    matchedTaskId, prepared.pluginId(), "已导入，等待宿主权限授权");
+                            service.confirmNativeImportCompleted(prepared.pluginId());
+                            long gen = marketController.recordHostInstallOutcome(
+                                    prepared.repoUrl(), prepared.name(), prepared.version(),
+                                    MarketItemSnapshot.InstallStatus.INSTALLED_DISABLED, "等待宿主权限授权");
+                            syncAllFromService(gen);
+                            String msg = "插件已导入，请完成宿主权限授权。";
+                            mainController.showNotice(msg);
+                            Host.toast(prepared.name() + " 已导入，请完成宿主权限授权。", Host.ToastType.WARNING);
+                            triggerPermissionAuthorization(matchedTaskId, prepared.pluginId(), true);
+                            return CompletableFuture.completedFuture(outcome);
+                        }
+                        case CONFLICT_ALREADY_LOADED -> {
+                            updateMarketDownloadTaskTerminalState(prepared, ModRow.Status.INSTALLED,
+                                    "已在宿主中加载", null);
+                            service.confirmNativeImportCompleted(prepared.pluginId());
+                            MarketItemSnapshot.InstallStatus conflictStatus =
+                                    outcome.runtimeState() == org.pf4j.PluginState.STARTED
+                                            ? MarketItemSnapshot.InstallStatus.INSTALLED_STARTED
+                                            : MarketItemSnapshot.InstallStatus.INSTALLED_DISABLED;
+                            long gen = marketController.recordHostInstallOutcome(
+                                    prepared.repoUrl(), prepared.name(), prepared.version(),
+                                    conflictStatus, "");
+                            syncAllFromService(gen);
+                            String msg = prepared.name() + " 已在 Salt Player 中加载，无需重复导入。";
+                            mainController.showNotice(msg);
+                            Host.toast(msg, Host.ToastType.WARNING);
+                            return CompletableFuture.completedFuture(outcome);
+                        }
+                        case UNSUPPORTED_HOST, SIGNATURE_MISMATCH, MANAGER_UNAVAILABLE -> {
+                            String fallbackMsg = "当前宿主环境暂不支持自动安装，已提供传统安装方式。";
+                            mainController.showNotice(fallbackMsg);
+                            Host.toast(fallbackMsg, Host.ToastType.WARNING);
+                            return service.installCachedPackage(prepared.logicalFile()).thenApply(diskOutcome -> {
+                                if (diskOutcome != null && diskOutcome.status() == InstallService.Status.DIRECT) {
+                                    updateMarketDownloadTaskTerminalState(prepared, ModRow.Status.INSTALLED,
+                                            "已写入插件目录，等待重启生效", null);
+                                    service.pendingImportStore().confirmImportedAndCleanup(prepared.pluginId());
+                                    service.refresh();
+                                    syncAllFromService();
+                                    String notice = prepared.name() + " " + prepared.version() + " 已写入插件目录，等待重启 Salt Player 后生效";
+                                    mainController.showNotice(notice);
+                                } else if (diskOutcome != null && diskOutcome.status() == InstallService.Status.FAILED) {
+                                    dev.saltupdater.core.UpdateError err = diskOutcome.error() != null
+                                            ? diskOutcome.error()
+                                            : dev.saltupdater.core.UpdateError.of("FALLBACK-INSTALL", "安装失败", "查看日志。");
+                                    updateMarketDownloadTaskTerminalState(prepared, ModRow.Status.ERROR,
+                                            err.getMessage(), err);
+                                    long gen = marketController.recordHostInstallOutcome(
+                                            prepared.repoUrl(), prepared.name(), prepared.version(),
+                                            MarketItemSnapshot.InstallStatus.FAILED, err.getMessage());
+                                    syncAllFromService(gen);
+                                    prompter.showError(ownerFrame(), "传统安装失败", err);
+                                }
+                                return outcome;
+                            });
+                        }
+                        default -> {
+                            // IMPORT_FAILED / START_FAILED / TIMEOUT / CONCURRENT_IN_PROGRESS:
+                            // Never mark installed, never write PendingRestartStore; preserve file for retry.
+                            dev.saltupdater.core.UpdateError err = dev.saltupdater.core.UpdateError.of(
+                                    "AUTO-IMPORT-" + outcome.status().name(),
+                                    outcome.detail(),
+                                    "已保留下载文件，可重试或在 Salt Player 模组管理中手动导入。",
+                                    outcome.cause());
+                            updateMarketDownloadTaskTerminalState(prepared, ModRow.Status.ERROR,
+                                    outcome.detail(), err);
+                            long gen = marketController.recordHostInstallOutcome(
+                                    prepared.repoUrl(), prepared.name(), prepared.version(),
+                                    MarketItemSnapshot.InstallStatus.FAILED, outcome.detail());
+                            syncAllFromService(gen);
+                            prompter.showError(ownerFrame(), "自动安装失败", err);
+                            return CompletableFuture.completedFuture(outcome);
+                        }
+                    }
+                });
+    }
+
+    private dev.saltupdater.host.HostNavigationBridge resolveNativeImportBridge() {
+        dev.saltupdater.host.HostNavigationBridge override = nativeImportBridgeOverride;
+        if (override != null) {
+            return override;
+        }
+        dev.saltupdater.MainPlugin plugin = dev.saltupdater.MainPlugin.get();
+        return plugin != null ? plugin.hostNavigationBridge() : null;
+    }
+
+    private boolean isRepoAlreadyInstalledLocally(GitHubRepoItem item) {
+        if (item == null || item.repo() == null) {
+            return false;
+        }
+        String targetSlug = item.repo().slug();
+        if (targetSlug == null || targetSlug.isBlank()) {
+            return false;
+        }
+        for (ModRow row : service.rows()) {
+            if (row != null && row.repo != null && targetSlug.equalsIgnoreCase(row.repo.slug())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public CompletableFuture<Void> handoffPreparedNativeImport(UpdateService.PreparedNativeImport prepared) {
+        if (closed || prepared == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        dev.saltupdater.host.HostNavigationBridge bridge = resolveNativeImportBridge();
+        DesktopUtil.ClipboardResult clip = nativeImportClipboardCopier.apply(prepared.physicalFile());
+        String physicalPathStr = prepared.physicalFile().toAbsolutePath().normalize().toString();
+
+        if (bridge == null) {
+            return handleNativeImportNavigationFallback(prepared, clip, "宿主原生导航桥接不可用");
+        }
+
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        bridge.openModManagementOrFallback(
+                () -> {
+                    dismissDetailPopupIfOpen();
+                    String subtitle = clip.success()
+                            ? "插件文件已下载并复制到剪贴板。Salt Player 已打开模组管理页面，请点击「导入」，在文件选择器中粘贴文件路径并完成导入。"
+                            : "插件文件已下载至本地目录（" + clip.detail() + "）。Salt Player 已打开模组管理页面，请点击「导入」并选择以下文件完成导入。";
+                    String details = "导入成功后，在模组管理页面启用插件即可立即生效，无需重启。\n\n"
+                            + "文件路径：" + physicalPathStr + "\n"
+                            + "SHA-256：" + prepared.sha256();
+                    mainController.showNotice("已准备好 " + prepared.name() + "，请在 Salt Player 模组管理中完成导入");
+                    Host.toast(clip.success()
+                            ? "已打开模组管理并复制路径，请点击「导入」后粘贴路径"
+                            : "已打开模组管理，请点击「导入」并选择已下载的安装包", Host.ToastType.SUCCESS);
+                    prompter.confirm(
+                            ownerFrame(),
+                            "已准备好插件，请完成导入",
+                            prepared.name() + "  " + prepared.version(),
+                            subtitle,
+                            details,
+                            "我已完成导入（清理临时文件）",
+                            "稍后处理（保留文件）"
+                    ).whenComplete((confirmed, err) -> {
+                        if (Boolean.TRUE.equals(confirmed) && !closed) {
+                            service.confirmNativeImportCompleted(prepared.pluginId());
+                            syncAllFromService();
+                            mainController.showNotice("已清理 " + prepared.name() + " 的临时导入文件");
+                        } else if (!closed) {
+                            mainController.showNotice("已保留 " + prepared.name() + " 的导入文件，可随时在模组管理中导入");
+                        }
+                        done.complete(null);
+                    });
+                },
+                reason -> handleNativeImportNavigationFallback(prepared, clip, reason)
+                        .whenComplete((v, err) -> done.complete(null))
+        );
+        return done;
+    }
+
+    private CompletableFuture<Void> handleNativeImportNavigationFallback(
+            UpdateService.PreparedNativeImport prepared,
+            DesktopUtil.ClipboardResult clip,
+            String reason) {
+        String physicalPathStr = prepared.physicalFile().toAbsolutePath().normalize().toString();
+        String clipLine = clip.success()
+                ? "完整文件路径已复制到剪贴板，您也可以手动打开 Salt Player 的「设置 -> 模组管理 -> 导入」粘贴路径。"
+                : "剪贴板暂不可用（" + clip.detail() + "），请点击下方按钮打开目录手动导入，或改用传统磁盘安装。";
+        String details = "自动跳转模组管理失败：" + (reason == null || reason.isBlank() ? "未知原因" : reason) + "\n\n"
+                + clipLine + "\n文件路径：" + physicalPathStr;
+        return prompter.confirm(
+                ownerFrame(),
+                "无法自动打开模组管理页面",
+                prepared.name() + "  " + prepared.version(),
+                "已保留下载好的安装包，未写入正式插件目录。您可以改用传统磁盘安装（重启 Salt Player 后生效），或打开所在目录手动导入。",
+                details,
+                "改用传统磁盘安装（重启生效）",
+                "保留文件并打开目录"
+        ).thenCompose(useLegacyDiskInstall -> {
+            if (closed) {
+                return CompletableFuture.completedFuture(null);
+            }
+            if (Boolean.TRUE.equals(useLegacyDiskInstall)) {
+                return service.installCachedPackage(prepared.logicalFile()).thenAccept(outcome -> {
+                    if (outcome != null && outcome.status() == InstallService.Status.DIRECT) {
+                        service.pendingImportStore().confirmImportedAndCleanup(prepared.pluginId());
+                        service.refresh();
+                        syncAllFromService();
+                        String notice = prepared.name() + " " + prepared.version() + " 已写入插件目录，等待重启 Salt Player 后生效";
+                        mainController.showNotice(notice);
+                        Host.toast(notice, Host.ToastType.SUCCESS);
+                    } else if (outcome != null && outcome.status() == InstallService.Status.FAILED) {
+                        prompter.showError(ownerFrame(), "磁盘安装失败",
+                                outcome.error() != null ? outcome.error()
+                                        : dev.saltupdater.core.UpdateError.of("FALLBACK-INSTALL", "安装失败", "请查看日志。"));
+                    }
+                });
+            }
+            if (service.paths() != null) {
+                FileExplorerService.openPluginManaged(
+                        service.paths().openableImportsDir(),
+                        service.paths(),
+                        "导入目录");
+            }
+            mainController.showNotice("已打开导入文件目录，请手动在 Salt Player 模组管理中导入");
+            return CompletableFuture.completedFuture(null);
+        });
     }
 
     public CompletableFuture<Void> installMarketRepoWithPrompts(GitHubRepoItem item,
@@ -1033,13 +2064,16 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                 meta.append("（预发布版本）");
             }
         }
+        boolean preferAutoNativeImport = activeNativeImportAdapter().isSupported() && !isRepoAlreadyInstalledLocally(item);
         String dialogTitle = selectedRelease != null ? "安装指定版本" : "从 GitHub 安装插件";
         String dialogHeading = selectedRelease != null
                 ? item.fullName() + "  " + selectedRelease.displayVersion()
                 : item.fullName();
         String dialogSubtitle = selectedRelease != null
-                ? "将下载该仓库的指定 Release（" + selectedRelease.displayVersion() + "）安装包并安装；如已安装则会替换为该版本。"
-                : "将通过该仓库的最新 Release 下载安装包并安装。Steam 源不参与这个操作。";
+                ? "将下载该仓库的指定 Release（" + selectedRelease.displayVersion() + "）安装包；如为新插件将尝试一键免重启导入并启用。"
+                : (preferAutoNativeImport
+                        ? "将下载该仓库的最新 Release 安装包并自动完成导入、加载与启用（无需重启 Salt Player）。"
+                        : "将通过该仓库的最新 Release 下载安装包并安装。Steam 源不参与这个操作。");
 
         java.util.concurrent.atomic.AtomicReference<dev.saltupdater.core.ReleaseInfo> resolvedLatest =
                 new java.util.concurrent.atomic.AtomicReference<>(selectedRelease);
@@ -1070,62 +2104,76 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
             }
             dev.saltupdater.core.ReleaseInfo targetRelease = resolvedLatest.get();
             String verSuffix = targetRelease != null ? " " + targetRelease.displayVersion() : "";
-            return askRestart("安装 " + item.fullName() + verSuffix).thenCompose(restart -> {
-                if (closed) {
-                    return CompletableFuture.completedFuture(null);
+            if (preferAutoNativeImport) {
+                mainController.showNotice("正在下载并自动安装 " + item.fullName() + verSuffix);
+                return service.downloadForNativeImport(item, targetRelease, serviceListener)
+                        .thenCompose(prepared -> {
+                            if (closed || prepared == null) {
+                                return CompletableFuture.completedFuture(null);
+                            }
+                            if (prepared.alreadyInstalledLocally()) {
+                                service.pendingImportStore().confirmImportedAndCleanup(prepared.pluginId());
+                                return runLegacyMarketDiskInstall(item, targetRelease);
+                            }
+                            return executeAutoNativeImport(prepared).thenApply(ignored -> null);
+                        })
+                        .exceptionally(failure -> {
+                            dev.saltupdater.core.UpdateError err = toUpdateError(failure);
+                            if (!"DL-CANCELLED".equals(err.code())) {
+                                prompter.showError(ownerFrame(), "自动安装失败", err);
+                            } else {
+                                mainController.showNotice("下载已取消");
+                            }
+                            syncAllFromService();
+                            return null;
+                        });
+            }
+            mainController.showNotice("正在准备安装 " + item.fullName() + verSuffix);
+            return runLegacyMarketDiskInstall(item, targetRelease);
+        });
+    }
+
+    private CompletableFuture<Void> runLegacyMarketDiskInstall(GitHubRepoItem item,
+                                                               dev.saltupdater.core.ReleaseInfo targetRelease) {
+        return service.installFromRepo(item, targetRelease, serviceListener).handle((result, failure) -> {
+            if (failure != null) {
+                dev.saltupdater.core.UpdateError err = toUpdateError(failure);
+                if (!"DL-CANCELLED".equals(err.code())) {
+                    prompter.showError(ownerFrame(), "市场安装失败", err);
+                } else {
+                    mainController.showNotice("下载已取消");
                 }
-                boolean useRestart = Boolean.TRUE.equals(restart);
-                boolean previousRestart = service.settings().autoRestart;
-                service.settings().autoRestart = useRestart;
-                mainController.showNotice("正在准备安装 " + item.fullName() + verSuffix);
-                return service.installFromRepo(item, targetRelease, serviceListener).handle((result, failure) -> {
-                    service.settings().autoRestart = previousRestart;
-                    if (failure != null) {
-                        dev.saltupdater.core.UpdateError err = toUpdateError(failure);
-                        if (!"DL-CANCELLED".equals(err.code())) {
-                            prompter.showError(ownerFrame(), "市场安装失败", err);
-                        } else {
-                            mainController.showNotice("下载已取消");
-                        }
-                        syncAllFromService();
-                        return null;
-                    }
-                    if (result == null || result.outcome() == null) {
-                        syncAllFromService();
-                        return null;
-                    }
-                    if (result.pluginId() != null && !result.pluginId().isBlank()) {
-                        service.repos().put(result.pluginId(), item.htmlUrl());
-                    }
-                    InstallService.InstallOutcome outcome = result.outcome();
-                    switch (outcome.status()) {
-                        case DIRECT -> {
-                            service.refresh();
-                            syncAllFromService();
-                            if (useRestart) {
-                                restartApplication("安装完成，正在重启 Salt Player...");
-                            } else {
-                                Host.toast(result.name() + " " + result.version() + " 已安装", Host.ToastType.SUCCESS);
-                            }
-                        }
-                        case DEFERRED -> {
-                            syncAllFromService();
-                            if (useRestart) {
-                                exitForDeferredInstall();
-                            } else {
-                                prompter.info(ownerFrame(), "已加入安装队列", outcome.message());
-                            }
-                        }
-                        case FAILED -> {
-                            syncAllFromService();
-                            prompter.showError(ownerFrame(), "安装失败",
-                                    outcome.error() != null ? outcome.error()
-                                            : dev.saltupdater.core.UpdateError.of("MARKET-INSTALL", "安装失败", "查看日志并重试。"));
-                        }
-                    }
-                    return null;
-                });
-            });
+                syncAllFromService();
+                return null;
+            }
+            if (result == null || result.outcome() == null) {
+                syncAllFromService();
+                return null;
+            }
+            if (result.pluginId() != null && !result.pluginId().isBlank()) {
+                service.repos().put(result.pluginId(), item.htmlUrl());
+            }
+            InstallService.InstallOutcome outcome = result.outcome();
+            switch (outcome.status()) {
+                case DIRECT -> {
+                    service.refresh();
+                    syncAllFromService();
+                    String notice = result.name() + " " + result.version() + " 已安装，等待重启 Salt Player 后生效";
+                    mainController.showNotice(notice);
+                    Host.toast(notice, Host.ToastType.SUCCESS);
+                }
+                case DEFERRED -> {
+                    syncAllFromService();
+                    promptDeferredInstall(result.name(), outcome.message());
+                }
+                case FAILED -> {
+                    syncAllFromService();
+                    prompter.showError(ownerFrame(), "安装失败",
+                            outcome.error() != null ? outcome.error()
+                                    : dev.saltupdater.core.UpdateError.of("MARKET-INSTALL", "安装失败", "查看日志并重试。"));
+                }
+            }
+            return null;
         });
     }
 
@@ -1166,58 +2214,43 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
             if (!Boolean.TRUE.equals(accepted) || closed) {
                 return CompletableFuture.completedFuture(null);
             }
-            return askRestart(actionWord + " " + row.mod.displayName() + " 至 " + selectedRelease.displayVersion()).thenCompose(restart -> {
-                if (closed) {
-                    return CompletableFuture.completedFuture(null);
-                }
-                boolean useRestart = Boolean.TRUE.equals(restart);
-                boolean previousRestart = service.settings().autoRestart;
-                service.settings().autoRestart = useRestart;
-                mainController.showNotice("正在准备" + actionWord + " " + row.mod.displayName() + " " + selectedRelease.displayVersion());
-                return service.installReleaseForMod(row, selectedRelease, serviceListener).handle((result, failure) -> {
-                    service.settings().autoRestart = previousRestart;
-                    if (failure != null) {
-                        dev.saltupdater.core.UpdateError err = toUpdateError(failure);
-                        if (!"DL-CANCELLED".equals(err.code())) {
-                            prompter.showError(ownerFrame(), "历史版本安装失败", err);
-                        } else {
-                            mainController.showNotice("下载已取消");
-                        }
-                        syncAllFromService();
-                        return null;
+            mainController.showNotice("正在准备" + actionWord + " " + row.mod.displayName() + " " + selectedRelease.displayVersion());
+            return service.installReleaseForMod(row, selectedRelease, serviceListener).handle((result, failure) -> {
+                if (failure != null) {
+                    dev.saltupdater.core.UpdateError err = toUpdateError(failure);
+                    if (!"DL-CANCELLED".equals(err.code())) {
+                        prompter.showError(ownerFrame(), "历史版本安装失败", err);
+                    } else {
+                        mainController.showNotice("下载已取消");
                     }
-                    if (result == null || result.outcome() == null) {
-                        syncAllFromService();
-                        return null;
-                    }
-                    InstallService.InstallOutcome outcome = result.outcome();
-                    switch (outcome.status()) {
-                        case DIRECT -> {
-                            service.refresh();
-                            syncAllFromService();
-                            if (useRestart) {
-                                restartApplication("安装完成，正在重启 Salt Player...");
-                            } else {
-                                Host.toast(result.name() + " 已" + actionWord + "至 " + result.version(), Host.ToastType.SUCCESS);
-                            }
-                        }
-                        case DEFERRED -> {
-                            syncAllFromService();
-                            if (useRestart) {
-                                exitForDeferredInstall();
-                            } else {
-                                prompter.info(ownerFrame(), "已加入退出后安装", outcome.message());
-                            }
-                        }
-                        case FAILED -> {
-                            syncAllFromService();
-                            prompter.showError(ownerFrame(), "历史版本安装失败",
-                                    outcome.error() != null ? outcome.error()
-                                            : dev.saltupdater.core.UpdateError.of("RELEASE-INSTALL", "安装失败", "查看日志并重试。"));
-                        }
-                    }
+                    syncAllFromService();
                     return null;
-                });
+                }
+                if (result == null || result.outcome() == null) {
+                    syncAllFromService();
+                    return null;
+                }
+                InstallService.InstallOutcome outcome = result.outcome();
+                switch (outcome.status()) {
+                    case DIRECT -> {
+                        service.refresh();
+                        syncAllFromService();
+                        String notice = result.name() + " 已" + actionWord + "至 " + result.version() + "，等待重启 Salt Player 后生效";
+                        mainController.showNotice(notice);
+                        Host.toast(notice, Host.ToastType.SUCCESS);
+                    }
+                    case DEFERRED -> {
+                        syncAllFromService();
+                        promptDeferredInstall(result.name(), outcome.message());
+                    }
+                    case FAILED -> {
+                        syncAllFromService();
+                        prompter.showError(ownerFrame(), "历史版本安装失败",
+                                outcome.error() != null ? outcome.error()
+                                        : dev.saltupdater.core.UpdateError.of("RELEASE-INSTALL", "安装失败", "查看日志并重试。"));
+                    }
+                }
+                return null;
             });
         });
     }
@@ -1426,37 +2459,25 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                 mainController.showNotice("已保留下载文件，稍后可再次点击更新直接安装");
                 return CompletableFuture.completedFuture(null);
             }
-            return askRestart("安装 " + row.mod.displayName()).thenCompose(restart -> {
-                if (closed) {
-                    return CompletableFuture.completedFuture(null);
-                }
-                boolean useRestart = Boolean.TRUE.equals(restart);
-                boolean previousRestart = service.settings().autoRestart;
-                service.settings().autoRestart = useRestart;
-                return service.install(row, serviceListener)
-                        .whenComplete((unused, err) -> service.settings().autoRestart = previousRestart)
-                        .thenCompose(unused -> {
-                            service.refresh();
-                            syncAllFromService();
-                            if (row.status == ModRow.Status.INSTALLED) {
-                                if (useRestart) {
-                                    return restartApplication("安装完成，正在重启 Salt Player...");
-                                }
-                                return CompletableFuture.completedFuture(null);
-                            }
-                            if (row.status == ModRow.Status.DEFERRED) {
-                                if (useRestart) {
-                                    return exitForDeferredInstall();
-                                }
-                                return prompter.info(ownerFrame(), "已加入退出后安装",
-                                        "关闭 Salt Player 后会自动安装；如不重启，可稍后手动启动。\n" + row.message);
-                            }
-                            if (row.status == ModRow.Status.ERROR && row.error != null) {
-                                return prompter.showError(ownerFrame(), "安装失败", row.error);
-                            }
+            return executeStateBasedUpdate(row)
+                    .thenCompose(hotOutcome -> {
+                        if (hotOutcome != null && (hotOutcome.isSuccess() || hotOutcome.requiresPermission())) {
                             return CompletableFuture.completedFuture(null);
-                        });
-            });
+                        }
+                        service.refresh();
+                        syncAllFromService();
+                        if (row.status == ModRow.Status.INSTALLED) {
+                            mainController.showNotice(row.mod.displayName() + " 已更新，等待重启 Salt Player 后生效");
+                            return CompletableFuture.completedFuture(null);
+                        }
+                        if (row.status == ModRow.Status.DEFERRED) {
+                            return promptDeferredInstall(row.mod.displayName(), row.message);
+                        }
+                        if (row.status == ModRow.Status.ERROR && row.error != null) {
+                            return prompter.showError(ownerFrame(), "安装失败", row.error);
+                        }
+                        return CompletableFuture.completedFuture(null);
+                    });
         });
     }
 
@@ -1557,59 +2578,183 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                         mainController.showNotice("安装包已保留，可逐个点击更新确认安装");
                         return CompletableFuture.completedFuture(null);
                     }
-                    return askRestart("批量安装 " + ready.size() + " 个更新").thenCompose(restart -> {
-                        if (closed) {
-                            return CompletableFuture.completedFuture(null);
-                        }
-                        boolean useRestart = Boolean.TRUE.equals(restart);
-                        boolean previousRestart = service.settings().autoRestart;
-                        service.settings().autoRestart = useRestart;
-                        // Non-blocking sequential CompletableFuture chain (never blocks ForkJoinPool with .join())
-                        CompletableFuture<Void> installChain = CompletableFuture.completedFuture(null);
-                        for (ModRow row : ready) {
-                            installChain = installChain.thenCompose(ignored -> {
-                                if (closed) {
-                                    return CompletableFuture.completedFuture(null);
+                    // Non-blocking sequential CompletableFuture chain preserving each item's
+                    // authoritative UpdateOutcome so hot-updated plugins are NEVER misclassified
+                    // as pending-restart plugins in the batch summary.
+                    Map<ModRow, dev.saltupdater.host.NativePluginUpdateAdapter.UpdateOutcome> batchOutcomes =
+                            new ConcurrentHashMap<>();
+                    CompletableFuture<Void> installChain = CompletableFuture.completedFuture(null);
+                    for (ModRow row : ready) {
+                        installChain = installChain.thenCompose(ignored -> {
+                            if (closed) {
+                                return CompletableFuture.completedFuture(null);
+                            }
+                            return executeStateBasedUpdate(row)
+                                    .thenApply(hotOutcome -> {
+                                        if (hotOutcome != null) {
+                                            batchOutcomes.put(row, hotOutcome);
+                                        }
+                                        return (Void) null;
+                                    })
+                                    .exceptionally(ex -> {
+                                        Log.warn("批量安装异常 (" + row.mod.id + "): " + ex.getMessage());
+                                        return null;
+                                    });
+                        });
+                    }
+                    return installChain
+                            .thenCompose(v -> {
+                                batchUpdateRunning.set(false);
+                                service.refresh();
+                                syncAllFromService();
+                                BatchUpdateSummary summaryCounts = summarizeBatchOutcomes(ready, batchOutcomes);
+                                if (summaryCounts.deferredCount() > 0) {
+                                    String summaryMsg = summaryCounts.formatDeferredDialogMessage();
+                                    return promptDeferredInstall("批量更新任务", summaryMsg);
                                 }
-                                return service.install(row, serviceListener)
-                                        .exceptionally(ex -> {
-                                            Log.warn("批量安装异常 (" + row.mod.id + "): " + ex.getMessage());
-                                            return null;
-                                        });
-                            });
-                        }
-                        return installChain
-                                .whenComplete((v, err) -> service.settings().autoRestart = previousRestart)
-                                .thenCompose(v -> {
-                                    batchUpdateRunning.set(false);
-                                    service.refresh();
-                                    syncAllFromService();
-                                    long installedCount = ready.stream().filter(r -> r.status == ModRow.Status.INSTALLED).count();
-                                    long deferredCount = ready.stream().filter(r -> r.status == ModRow.Status.DEFERRED).count();
-                                    if (deferredCount > 0 && useRestart) {
-                                        return exitForDeferredInstall();
-                                    }
-                                    if (installedCount > 0 && useRestart) {
-                                        return restartApplication("批量安装完成，正在重启 Salt Player...");
-                                    }
+                                if (summaryCounts.failedCount() > 0) {
                                     return showBatchResult(ready);
-                                });
-                    });
+                                }
+                                String batchNotice = summaryCounts.formatCompletionNotice();
+                                if (!batchNotice.isEmpty()) {
+                                    mainController.showNotice(batchNotice);
+                                    Host.toast(batchNotice, Host.ToastType.SUCCESS);
+                                }
+                                return CompletableFuture.completedFuture(null);
+                            });
                 });
             });
         }).whenComplete((v, err) -> batchUpdateRunning.set(false));
     }
 
-    private CompletableFuture<Boolean> askRestart(String title) {
+    /**
+     * Authoritative per-item final disposition derived from the single update transaction's
+     * {@link dev.saltupdater.host.NativePluginUpdateAdapter.UpdateOutcome} and {@link ModRow.Status}.
+     */
+    public enum UpdateDisposition {
+        HOT_UPDATED,
+        WAITING_PERMISSION,
+        PENDING_RESTART,
+        DEFERRED,
+        FAILED
+    }
+
+    public record BatchUpdateSummary(
+            int totalCount,
+            int hotUpdatedCount,
+            int waitingPermissionCount,
+            int pendingRestartCount,
+            int deferredCount,
+            int failedCount) {
+
+        public String formatDeferredDialogMessage() {
+            List<String> parts = new ArrayList<>();
+            if (hotUpdatedCount > 0) parts.add(hotUpdatedCount + " 个已热更新生效（无需重启）");
+            if (waitingPermissionCount > 0) parts.add(waitingPermissionCount + " 个等待宿主权限授权");
+            if (pendingRestartCount > 0) parts.add(pendingRestartCount + " 个已完成文件替换（待重启生效）");
+            if (deferredCount > 0) parts.add(deferredCount + " 个因文件被占用或自更新需在退出 Salt Player 后替换");
+            if (failedCount > 0) parts.add(failedCount + " 个失败");
+            return "共处理 " + totalCount + " 个插件：" + String.join("，", parts) + "。";
+        }
+
+        /**
+         * Returns the single non-contradictory batch completion notice (empty when a single
+         * hot-updated or permission-waiting plugin already emitted its exact per-item notice).
+         */
+        public String formatCompletionNotice() {
+            if (deferredCount > 0 || failedCount > 0) {
+                return "";
+            }
+            if (pendingRestartCount > 0) {
+                List<String> parts = new ArrayList<>();
+                if (hotUpdatedCount > 0) {
+                    parts.add(hotUpdatedCount + " 个插件已热更新生效");
+                }
+                if (waitingPermissionCount > 0) {
+                    parts.add(waitingPermissionCount + " 个插件等待宿主权限授权");
+                }
+                parts.add(pendingRestartCount + " 个插件更新已完成，等待重启 Salt Player 后生效");
+                return String.join("，", parts);
+            }
+            if (hotUpdatedCount > 0 && waitingPermissionCount > 0) {
+                return hotUpdatedCount + " 个插件已热更新生效，" + waitingPermissionCount + " 个插件等待宿主权限授权";
+            }
+            if (hotUpdatedCount > 1 && waitingPermissionCount == 0) {
+                return hotUpdatedCount + " 个插件已热更新生效，无需重启 Salt Player";
+            }
+            // Single hot-updated or permission-waiting plugin already received its exact
+            // per-plugin notice inside executeStateBasedUpdate(); never emit a contradictory toast.
+            return "";
+        }
+    }
+
+    public static UpdateDisposition classifyUpdateDisposition(
+            ModRow.Status rowStatus,
+            dev.saltupdater.host.NativePluginUpdateAdapter.UpdateOutcome outcome) {
+        if (outcome != null && outcome.isSuccess()) {
+            return UpdateDisposition.HOT_UPDATED;
+        }
+        if (outcome != null && outcome.requiresPermission()) {
+            return UpdateDisposition.WAITING_PERMISSION;
+        }
+        if (rowStatus == ModRow.Status.DEFERRED) {
+            return UpdateDisposition.DEFERRED;
+        }
+        if (rowStatus == ModRow.Status.ERROR) {
+            return UpdateDisposition.FAILED;
+        }
+        if (rowStatus == ModRow.Status.INSTALLED) {
+            return UpdateDisposition.PENDING_RESTART;
+        }
+        return UpdateDisposition.FAILED;
+    }
+
+    public static BatchUpdateSummary summarizeBatchOutcomes(
+            List<ModRow> rows,
+            Map<ModRow, dev.saltupdater.host.NativePluginUpdateAdapter.UpdateOutcome> outcomes) {
+        int hot = 0;
+        int perm = 0;
+        int pendingRestart = 0;
+        int deferred = 0;
+        int failed = 0;
+        if (rows != null) {
+            for (ModRow row : rows) {
+                if (row == null) continue;
+                var outcome = outcomes != null ? outcomes.get(row) : null;
+                switch (classifyUpdateDisposition(row.status, outcome)) {
+                    case HOT_UPDATED -> hot++;
+                    case WAITING_PERMISSION -> perm++;
+                    case PENDING_RESTART -> pendingRestart++;
+                    case DEFERRED -> deferred++;
+                    case FAILED -> failed++;
+                }
+            }
+        }
+        return new BatchUpdateSummary(rows == null ? 0 : rows.size(), hot, perm, pendingRestart, deferred, failed);
+    }
+
+    private CompletableFuture<Void> promptDeferredInstall(String targetName, String detailMessage) {
+        String title = "需要退出 Salt Player 完成替换";
+        String heading = targetName + " 已加入退出后安装队列";
+        String subtitle = "目标插件文件当前被 Salt Player 占用（或为插件中心自更新），文件替换将在退出 Salt Player 后自动执行，当前尚未完成安装。";
+        String details = (detailMessage == null || detailMessage.isBlank())
+                ? "点击「立即退出并安装」将退出 Salt Player 并由后台安装助手完成替换；选择「稍后手动关闭」则可继续使用，待您手动退出 Salt Player 后自动完成替换。"
+                : detailMessage + "\n\n点击「立即退出并安装」将退出 Salt Player 并由后台安装助手完成替换；选择「稍后手动关闭」则可继续使用，待您手动退出后自动完成。";
         return prompter.confirm(
                 ownerFrame(),
                 title,
-                "安装完成后是否重启 Salt Player？",
-                "选择“安装并重启”会在安装任务完成后自动启动播放器；选择“仅安装”则只提示，不自动重启。",
-                "安装过程中请勿手动再次启动 Salt Player。",
-                "安装并重启",
-                "仅安装"
-        );
+                heading,
+                subtitle,
+                details,
+                "立即退出并安装",
+                "稍后手动关闭"
+        ).thenCompose(exitNow -> {
+            if (Boolean.TRUE.equals(exitNow) && !closed) {
+                return exitForDeferredInstall();
+            }
+            mainController.showNotice(targetName + " 将在关闭 Salt Player 后自动完成文件替换");
+            return CompletableFuture.completedFuture(null);
+        });
     }
 
     private CompletableFuture<Void> restartApplication(String message) {
@@ -1672,8 +2817,53 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                 );
     }
 
-    /** Exact 1.8.1 uninstall guidance: activate Salt Player foreground (fallback to pluginsRoot) + toast. */
+    private void uninstallPlugin(ModRow row) {
+        dev.saltupdater.core.ModInfo mod = (row != null) ? row.mod : null;
+        if (mod == null || mod.id == null || mod.id.isBlank()) {
+            fallbackOpenModManagement(null, "目标插件信息无效");
+            return;
+        }
+        boolean isSelf = dev.saltupdater.host.HostNavigationBridge.SELF_PLUGIN_ID.equalsIgnoreCase(mod.id.trim());
+        Log.info("[HostNav] 卸载入口导航决策: pluginId=" + mod.id
+                + " name=" + mod.displayName()
+                + " enabled=" + mod.enabled
+                + " isSelf=" + isSelf
+                + " target=ScreenRoute.ModManagement");
+
+        dev.saltupdater.MainPlugin plugin = dev.saltupdater.MainPlugin.get();
+        dev.saltupdater.host.HostNavigationBridge bridge = plugin != null ? plugin.hostNavigationBridge() : null;
+        if (bridge == null) {
+            fallbackOpenModManagement(mod, "宿主导航桥接未就绪");
+            return;
+        }
+
+        bridge.openModManagementOrFallback(
+                () -> {
+                    dismissDetailPopupIfOpen();
+                    String guidance = dev.saltupdater.host.HostNavigationBridge.formatUninstallGuidance(mod, true);
+                    Host.toast(guidance, isSelf ? Host.ToastType.WARNING : Host.ToastType.SUCCESS);
+                },
+                reason -> fallbackOpenModManagement(mod, reason)
+        );
+    }
+
+    private void dismissDetailPopupIfOpen() {
+        Window detailWin = lastOpenedWindows.get("detail");
+        if (detailWin != null && detailWin.isDisplayable() && detailWin.isVisible()) {
+            try {
+                detailWin.dispose();
+            } catch (Throwable ignored) {
+                // Best-effort hide detail popup so host window is unobstructed.
+            }
+        }
+    }
+
+    /** Preserved public entrypoint; delegates to fallback guidance. */
     public void openModManagement() {
+        fallbackOpenModManagement(null, "direct_open_mod_management");
+    }
+
+    private void fallbackOpenModManagement(dev.saltupdater.core.ModInfo mod, String reason) {
         String family = "";
         try {
             if (service.paths() != null) {
@@ -1683,11 +2873,13 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
             Log.warn("无法读取宿主包名: " + failure);
         }
         boolean launched = false;
+        String fallbackMethod = "none";
         if (family != null && !family.isBlank()) {
             for (String appId : new String[]{"!SaltPlayerforWindows", "!App"}) {
                 try {
                     new ProcessBuilder("explorer.exe", "shell:AppsFolder\\" + family + appId).start();
                     launched = true;
+                    fallbackMethod = "msix_appsfolder:" + family + appId;
                     break;
                 } catch (Throwable failure) {
                     Log.warn("激活宿主失败: " + family + appId + " (" + failure + ")");
@@ -1695,13 +2887,17 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
             }
         }
         if (!launched && service.paths() != null) {
-            try {
-                DesktopUtil.openFolder(service.paths().pluginsRoot);
-            } catch (Throwable failure) {
-                Log.warn("打开插件目录失败: " + failure);
-            }
+            FileExplorerService.OpenResult openRes = FileExplorerService.openExisting(
+                    service.paths().openablePluginsRoot(),
+                    service.paths(),
+                    "插件目录");
+            fallbackMethod = openRes.success() ? "open_plugins_folder" : "open_plugins_folder_failed";
         }
-        Host.toast("请在 Salt Player 的「设置 -> 模组管理」中卸载该插件", Host.ToastType.WARNING);
+        Log.info("[HostNav] 卸载入口回退完成: pluginId=" + (mod != null ? mod.id : "null")
+                + " reason=" + reason
+                + " fallbackMethod=" + fallbackMethod);
+        String guidance = dev.saltupdater.host.HostNavigationBridge.formatUninstallGuidance(mod, false);
+        Host.toast(guidance, Host.ToastType.WARNING);
     }
 
     private static boolean isEligibleForBatchUpdate(ModRow row) {
@@ -1776,7 +2972,142 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
         }
     }
 
+    private static final int GREETING_RECHECK_DELAY_MS = 150;
     private volatile boolean userEnteredPluginCenter = false;
+    private volatile javax.swing.Timer pendingGreetingRecheckTimer;
+    private volatile dev.saltupdater.host.HostNavigationBridge nativeImportBridgeOverride;
+    private volatile dev.saltupdater.host.NativePluginImportAdapter nativeImportAdapterOverride;
+    private volatile dev.saltupdater.host.NativePluginUpdateAdapter nativeUpdateAdapterOverride;
+    private volatile dev.saltupdater.host.HotUpdateGuardStore hotUpdateGuardStoreOverride;
+    private final dev.saltupdater.host.NativePluginImportAdapter defaultNativeImportAdapter;
+    private final dev.saltupdater.host.NativePluginUpdateAdapter defaultNativeUpdateAdapter;
+    private final dev.saltupdater.host.HotUpdateGuardStore defaultHotUpdateGuardStore;
+    private final java.util.Set<String> activeHotUpdatePluginIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Set<String> activeHotUpdateTaskIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private volatile java.util.function.Function<java.nio.file.Path, DesktopUtil.ClipboardResult> nativeImportClipboardCopier =
+            DesktopUtil::copyPathToClipboard;
+
+    private boolean hasPendingGreeting() {
+        return (festivalManager != null && festivalManager.pendingCount() > 0)
+                || (solarTermManager != null && solarTermManager.pendingCount() > 0);
+    }
+
+    private boolean isAnyGreetingShowing() {
+        return (festivalManager != null && festivalManager.isShowingCard())
+                || (solarTermManager != null && solarTermManager.isShowingCard());
+    }
+
+    private static boolean isWindowAliveAndVisible(Window win) {
+        return win != null && win.isDisplayable() && win.isVisible();
+    }
+
+    private boolean isOtherSettingsWindowOpen(String closingKey) {
+        if (!"settings".equals(closingKey) && isWindowAliveAndVisible(lastOpenedWindows.get("settings"))) {
+            return true;
+        }
+        if (!"easter-egg-settings".equals(closingKey) && isWindowAliveAndVisible(lastOpenedWindows.get("easter-egg-settings"))) {
+            return true;
+        }
+        return false;
+    }
+
+    private void onSettingsSubWindowClosed(String closingKey) {
+        lastOpenedWindows.remove(closingKey);
+        if (closed) {
+            return;
+        }
+        if (isOtherSettingsWindowOpen(closingKey)) {
+            return;
+        }
+        Window win = mainWindow;
+        if (win == null || !win.isDisplayable() || !win.isShowing()) {
+            return;
+        }
+        Runnable restore = () -> {
+            if (closed || mainWindow != win || !win.isDisplayable() || !win.isShowing()) {
+                return;
+            }
+            if (isOtherSettingsWindowOpen(closingKey)) {
+                return;
+            }
+            try {
+                win.toFront();
+                win.requestFocus();
+            } catch (Throwable ignored) {
+                // Best-effort focus restoration.
+            }
+            triggerGreetingsOrScheduleRecheck(win);
+        };
+        if (SwingUtilities.isEventDispatchThread()) {
+            restore.run();
+        } else {
+            SwingUtilities.invokeLater(restore);
+        }
+    }
+
+    private void triggerGreetingsOrScheduleRecheck(Window win) {
+        if (closed || win == null || mainWindow != win || !userEnteredPluginCenter) {
+            return;
+        }
+        if (!win.isDisplayable() || !win.isShowing()) {
+            cancelPendingGreetingRecheck();
+            return;
+        }
+        if (FestivalManager.isOwnerForegroundReady(win)) {
+            cancelPendingGreetingRecheck();
+            festivalManager.onMainWindowReady(win);
+            solarTermManager.onMainWindowReady(win);
+            return;
+        }
+        if (hasPendingGreeting() && !isAnyGreetingShowing()) {
+            scheduleOneShotGreetingRecheck(win);
+        }
+    }
+
+    private void scheduleOneShotGreetingRecheck(Window win) {
+        Runnable schedule = () -> {
+            if (closed || win == null || mainWindow != win || !userEnteredPluginCenter) {
+                return;
+            }
+            if (!hasPendingGreeting() || isAnyGreetingShowing()) {
+                cancelPendingGreetingRecheck();
+                return;
+            }
+            cancelPendingGreetingRecheck();
+            javax.swing.Timer timer = new javax.swing.Timer(GREETING_RECHECK_DELAY_MS, evt -> {
+                pendingGreetingRecheckTimer = null;
+                if (closed || mainWindow != win || !userEnteredPluginCenter) {
+                    return;
+                }
+                if (!win.isDisplayable() || !win.isShowing()) {
+                    return;
+                }
+                if (!hasPendingGreeting() || isAnyGreetingShowing()) {
+                    return;
+                }
+                if (FestivalManager.isOwnerForegroundReady(win)) {
+                    festivalManager.onMainWindowReady(win);
+                    solarTermManager.onMainWindowReady(win);
+                }
+            });
+            timer.setRepeats(false);
+            pendingGreetingRecheckTimer = timer;
+            timer.start();
+        };
+        if (SwingUtilities.isEventDispatchThread()) {
+            schedule.run();
+        } else {
+            SwingUtilities.invokeLater(schedule);
+        }
+    }
+
+    private void cancelPendingGreetingRecheck() {
+        javax.swing.Timer existing = pendingGreetingRecheckTimer;
+        pendingGreetingRecheckTimer = null;
+        if (existing != null) {
+            existing.stop();
+        }
+    }
 
     private void attachAndNotifyFestivalManager(Window win, boolean notifyImmediately) {
         if (win == null || closed) return;
@@ -1788,15 +3119,14 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
             win.addWindowListener(new WindowAdapter() {
                 @Override
                 public void windowActivated(WindowEvent e) {
-                    if (!closed && mainWindow == win && userEnteredPluginCenter) {
-                        festivalManager.onMainWindowReady(win);
-                        solarTermManager.onMainWindowReady(win);
-                    }
+                    reconcilePendingPermissionTasks();
+                    triggerGreetingsOrScheduleRecheck(win);
                 }
 
                 @Override
                 public void windowClosed(WindowEvent e) {
                     userEnteredPluginCenter = false;
+                    cancelPendingGreetingRecheck();
                     festivalManager.onMainWindowClosed(win);
                     solarTermManager.onMainWindowClosed(win);
                     if (festivalAttachedWindow == win) {
@@ -1804,14 +3134,18 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
                     }
                 }
             });
-        }
-        if (notifyImmediately) {
-            SwingUtilities.invokeLater(() -> {
-                if (!closed && mainWindow == win && FestivalManager.isOwnerForegroundReady(win)) {
-                    festivalManager.onMainWindowReady(win);
-                    solarTermManager.onMainWindowReady(win);
+            win.addWindowFocusListener(new WindowAdapter() {
+                @Override
+                public void windowGainedFocus(WindowEvent e) {
+                    reconcilePendingPermissionTasks();
+                    if (hasPendingGreeting() && !isAnyGreetingShowing()) {
+                        triggerGreetingsOrScheduleRecheck(win);
+                    }
                 }
             });
+        }
+        if (notifyImmediately) {
+            SwingUtilities.invokeLater(() -> triggerGreetingsOrScheduleRecheck(win));
         }
     }
 
@@ -1856,10 +3190,17 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
 
     public void openEasterEggSettingsWindow() {
         if (closed) return;
+        if (mainWindow != null) {
+            userEnteredPluginCenter = true;
+        }
         try {
             Class<?> cls = Class.forName("dev.saltupdater.ui.compose.ComposeEasterEggSettingsWindow");
-            cls.getMethod("open", Window.class, Theme.class, SettingsController.class)
-                    .invoke(null, ownerFrame(), theme, settingsController);
+            Runnable onDispose = () -> onSettingsSubWindowClosed("easter-egg-settings");
+            Object opened = cls.getMethod("open", Window.class, Theme.class, SettingsController.class, Runnable.class)
+                    .invoke(null, ownerFrame(), theme, settingsController, onDispose);
+            if (opened instanceof Window w) {
+                lastOpenedWindows.put("easter-egg-settings", w);
+            }
         } catch (Throwable ex) {
             Log.warn("打开 ComposeEasterEggSettingsWindow 失败: " + ex.getMessage());
         }
@@ -1898,7 +3239,13 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        if (service.tokenStateManager() != null && tokenRecoveryListener != null) {
+            service.tokenStateManager().removeRecoveryListener(tokenRecoveryListener);
+        }
         cancelPendingResumeAutoCheck();
+        cancelPendingGreetingRecheck();
+        defaultNativeImportAdapter.shutdown();
+        defaultNativeUpdateAdapter.shutdown();
         festivalManager.close();
         solarTermManager.close();
         mainController.disposeWindowObservers();
@@ -1912,6 +3259,7 @@ public final class ProductionWindowCoordinator implements AutoCloseable {
         } catch (Throwable ignored) {
             // Compose runtime optional on shutdown.
         }
+        cacheClearExecutor.shutdownNow();
         sharedMediaCache.clear();
         mainWindow = null;
     }

@@ -138,6 +138,14 @@ public final class InstalledListController {
 
     /** Replaces the installed rows list and synchronizes MarketController immediately. */
     public void setRows(List<ModRow> rows) {
+        setRows(rows, true);
+    }
+
+    /**
+     * Replaces the installed rows list; callers that synchronize {@link MarketController}
+     * with live host runtime info and a monotonic generation token may pass {@code syncMarket=false}.
+     */
+    public void setRows(List<ModRow> rows, boolean syncMarket) {
         List<ModRow> copy = rows == null ? List.of() : List.copyOf(rows);
         InstalledListState next;
         synchronized (stateLock) {
@@ -154,7 +162,7 @@ public final class InstalledListController {
             next = rebuildStateLocked();
             this.currentState = next;
         }
-        if (marketController != null) {
+        if (syncMarket && marketController != null) {
             marketController.syncInstalledRows(copy);
         }
         publish(next);

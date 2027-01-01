@@ -1,5 +1,8 @@
 package dev.saltupdater.ui;
 
+import dev.saltupdater.core.PendingRestartStore;
+
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
@@ -33,6 +36,7 @@ public final class MainWindowSnapshot {
     public final boolean darkMode;
     public final int fontScale;
     public final Set<String> openSubWindows;
+    public final List<PendingRestartStore.Entry> pendingRestarts;
 
     public MainWindowSnapshot(
             Page activePage,
@@ -46,7 +50,7 @@ public final class MainWindowSnapshot {
             int fontScale,
             Set<String> openSubWindows) {
         this(activePage, statusText, progressDetail, totalInstalledCount, updatableCount,
-                activeDownloadCount, "", batchRunning, darkMode, fontScale, openSubWindows);
+                activeDownloadCount, "", batchRunning, darkMode, fontScale, openSubWindows, List.of());
     }
 
     public MainWindowSnapshot(
@@ -61,6 +65,23 @@ public final class MainWindowSnapshot {
             boolean darkMode,
             int fontScale,
             Set<String> openSubWindows) {
+        this(activePage, statusText, progressDetail, totalInstalledCount, updatableCount,
+                activeDownloadCount, activeDownloadSummary, batchRunning, darkMode, fontScale, openSubWindows, List.of());
+    }
+
+    public MainWindowSnapshot(
+            Page activePage,
+            String statusText,
+            String progressDetail,
+            int totalInstalledCount,
+            int updatableCount,
+            int activeDownloadCount,
+            String activeDownloadSummary,
+            boolean batchRunning,
+            boolean darkMode,
+            int fontScale,
+            Set<String> openSubWindows,
+            List<PendingRestartStore.Entry> pendingRestarts) {
         this.activePage = activePage != null ? activePage : Page.INSTALLED;
         this.statusText = statusText == null ? "" : statusText;
         this.progressDetail = progressDetail == null ? "" : progressDetail;
@@ -72,6 +93,7 @@ public final class MainWindowSnapshot {
         this.darkMode = darkMode;
         this.fontScale = Math.max(85, Math.min(125, fontScale));
         this.openSubWindows = openSubWindows == null ? Set.of() : Set.copyOf(openSubWindows);
+        this.pendingRestarts = pendingRestarts == null ? List.of() : List.copyOf(pendingRestarts);
     }
 
     public static MainWindowSnapshot initial(boolean darkMode, int fontScale) {
@@ -97,6 +119,7 @@ public final class MainWindowSnapshot {
                 && fontScale == other.fontScale
                 && Objects.equals(statusText, other.statusText)
                 && Objects.equals(progressDetail, other.progressDetail)
-                && Objects.equals(openSubWindows, other.openSubWindows);
+                && Objects.equals(openSubWindows, other.openSubWindows)
+                && Objects.equals(pendingRestarts, other.pendingRestarts);
     }
 }

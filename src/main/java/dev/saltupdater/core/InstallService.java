@@ -67,7 +67,20 @@ public final class InstallService {
         }
     }
 
-    public record BackupStats(int entries, long bytes) {
+    public record BackupStats(int entries, long bytes, String error) {
+        public BackupStats(int entries, long bytes) {
+            this(entries, bytes, "");
+        }
+
+        public BackupStats {
+            entries = Math.max(0, entries);
+            bytes = Math.max(0L, bytes);
+            error = error == null ? "" : error;
+        }
+
+        public boolean hasError() {
+            return !error.isBlank();
+        }
     }
 
     private final AppPaths paths;
@@ -124,18 +137,29 @@ public final class InstallService {
             }
             move(staging, targetDir);
             createdTargetDir = true;
-            if (Files.exists(targetPackage) && !targetPackage.equals(oldPackage)) {
+            if (Files.exists(targetPackage) && !isSamePath(targetPackage, oldPackage)) {
                 Files.deleteIfExists(targetPackage);
             }
             Files.copy(packageFile, targetPackage, StandardCopyOption.REPLACE_EXISTING);
             createdTargetPackage = true;
-            if (oldPackage != null && !oldPackage.equals(targetPackage)) {
+            IOException oldPkgDeleteFailure = null;
+            if (oldPackage != null && Files.isRegularFile(oldPackage) && !isSamePath(oldPackage, targetPackage)) {
                 try {
                     Files.deleteIfExists(oldPackage);
-                } catch (IOException ignored) {
-                    Log.warn("旧 .spmod 无法删除（可能被占用）: " + oldPackage);
+                } catch (IOException deleteFailure) {
+                    oldPkgDeleteFailure = deleteFailure;
+                    Log.warn("[Install] 旧 .spmod 删除失败（可能被占用）: pluginId=" + mod.id
+                            + " jobId=" + jobId
+                            + " oldPackage=" + oldPackage.toAbsolutePath().normalize()
+                            + " exType=" + deleteFailure.getClass().getName()
+                            + " reason=" + deleteFailure.getMessage());
                 }
             }
+            // Re-verify disk state: check if dual .spmod conflict remains after installation.
+            boolean oldPackageStillExists = oldPackage != null
+                    && Files.isRegularFile(oldPackage)
+                    && !isSamePath(oldPackage, targetPackage);
+            boolean newPackageVerified = Files.isRegularFile(targetPackage) && Files.isDirectory(targetDir);
             // If the old .spmod was backed up, the old directory is redundant.
             if (Files.isRegularFile(oldPackageBackup)) {
                 deleteRecursively(oldDirBackup);
@@ -146,32 +170,62 @@ public final class InstallService {
             } else {
                 deleteRecursively(backup);
             }
+            if (oldPackageStillExists) {
+                Log.warn("[Install] 检测到双包残留冲突，禁止误报 DIRECT 完全成功: pluginId=" + mod.id
+                        + " jobId=" + jobId
+                        + " oldPackage=" + oldPackage.toAbsolutePath().normalize()
+                        + " targetPackage=" + targetPackage.toAbsolutePath().normalize()
+                        + " newPackageVerified=" + newPackageVerified);
+                if (allowDeferred) {
+                    return deferOldPackageCleanup(mod, oldPackage, targetPackage, newVersion, jobId, oldPkgDeleteFailure);
+                }
+                UpdateError conflictErr = UpdateError.of(
+                        "INS-OLD-PACKAGE-LOCKED",
+                        "新版本文件已写入，但旧版 .spmod 因被占用无法删除，存在双包冲突: " + oldPackage.getFileName(),
+                        "请勿删除新版本文件；关闭 Salt Player 后手动移除旧包 " + oldPackage.toAbsolutePath().normalize() + " 或重启后重试。",
+                        oldPkgDeleteFailure);
+                return new InstallOutcome(Status.FAILED, conflictErr.userMessage(), conflictErr, targetDir, jobId);
+            }
             String message = "已替换 " + mod.displayName() + " 的文件（" + mod.version + " → " + newVersion
                     + "）。如果播放器仍显示旧版本，重启后生效。";
             Log.info(message);
             return new InstallOutcome(Status.DIRECT, message, null, targetDir, jobId);
         } catch (IOException failure) {
-            rollback(staging, oldDir, oldDirBackup, targetDir, targetDirBackup, targetPackage,
-                    oldPackage, oldPackageBackup, movedOldDir, movedTargetDir, createdTargetDir, createdTargetPackage);
-            if (!settings.backupEnabled) {
-                deleteRecursively(backup);
+            boolean rollbackOk = rollback(mod.id, jobId, backup, staging, oldDir, oldDirBackup, targetDir,
+                    targetDirBackup, targetPackage, oldPackage, oldPackageBackup,
+                    movedOldDir, movedTargetDir, createdTargetDir, createdTargetPackage);
+            if (rollbackOk) {
+                if (!settings.backupEnabled) {
+                    deleteRecursively(backup);
+                }
+            } else {
+                preserveFailedRollbackBackup(backup, jobId, mod, newVersion, "direct", failure);
             }
             boolean locked = isLocked(failure);
-            Log.warn("直接安装失败" + (locked ? "（文件被占用）" : "") + ": " + failure);
-            if (locked && allowDeferred) {
+            Log.warn("直接安装失败" + (locked ? "（文件被占用）" : "") + " rollbackOk=" + rollbackOk + ": " + failure);
+            if (locked && allowDeferred && rollbackOk) {
                 return defer(mod, packageFile, release, newBase, jobId,
                         "文件正在被 Salt Player 占用，已转为关闭后安装。");
             }
             UpdateError error = UpdateError.of(locked ? "INS-LOCKED" : "INS-FAILED",
-                    locked ? "插件文件正在被占用，无法直接替换" : "安装失败: " + failure.getMessage(),
-                    locked ? "关闭 Salt Player 后重试，或允许插件在关闭后自动安装。"
-                            : "检查磁盘空间、文件权限，或查看日志。", failure);
+                    !rollbackOk
+                            ? "安装失败且回滚未完全成功，已永久保留恢复备份目录: " + backup.toAbsolutePath().normalize()
+                            : (locked ? "插件文件正在被占用，无法直接替换" : "安装失败: " + failure.getMessage()),
+                    !rollbackOk
+                            ? "请勿删除备份目录 " + backup.toAbsolutePath().normalize() + "，关闭 Salt Player 后手动恢复旧版本。"
+                            : (locked ? "关闭 Salt Player 后重试，或允许插件在关闭后自动安装。"
+                                    : "检查磁盘空间、文件权限，或查看日志。"), failure);
             return new InstallOutcome(Status.FAILED, error.userMessage(), error, null, "");
         } catch (UpdateError error) {
-            rollback(staging, oldDir, oldDirBackup, targetDir, targetDirBackup, targetPackage,
-                    oldPackage, oldPackageBackup, movedOldDir, movedTargetDir, createdTargetDir, createdTargetPackage);
-            if (!settings.backupEnabled) {
-                deleteRecursively(backup);
+            boolean rollbackOk = rollback(mod.id, jobId, backup, staging, oldDir, oldDirBackup, targetDir,
+                    targetDirBackup, targetPackage, oldPackage, oldPackageBackup,
+                    movedOldDir, movedTargetDir, createdTargetDir, createdTargetPackage);
+            if (rollbackOk) {
+                if (!settings.backupEnabled) {
+                    deleteRecursively(backup);
+                }
+            } else {
+                preserveFailedRollbackBackup(backup, jobId, mod, newVersion, "direct", error);
             }
             return new InstallOutcome(Status.FAILED, error.userMessage(), error, null, "");
         } finally {
@@ -394,29 +448,168 @@ public final class InstallService {
         return null;
     }
 
-    private void rollback(Path staging, Path oldDir, Path oldDirBackup, Path targetDir,
-                          Path targetDirBackup, Path targetPackage, Path oldPackage,
-                          Path oldPackageBackup, boolean movedOldDir, boolean movedTargetDir,
-                          boolean createdTargetDir, boolean createdTargetPackage) {
-        deleteRecursively(staging);
+    private InstallOutcome deferOldPackageCleanup(ModInfo mod, Path oldPackage, Path targetPackage,
+                                                  String newVersion, String jobId, Throwable cause) {
         try {
-            if (createdTargetDir) {
-                deleteRecursively(targetDir);
+            Path jobDir = paths.jobsDir.resolve(jobId);
+            Files.createDirectories(jobDir);
+            Path pendingFlag = paths.updatesDir.resolve("pending-" + jobId + ".flag");
+            Files.writeString(pendingFlag, "cleanup-old-package", StandardCharsets.UTF_8);
+            Path jobFile = jobDir.resolve("job.json");
+            Path physicalJobFile = paths.physicalJobsDir.resolve(jobId).resolve("job.json");
+            String appCommand = ProcessHandle.current().info().command().orElse("");
+            String packageFamily = paths.packageFamilyName();
+            String jobJson = Json.write(Json.object(
+                    "id", jobId,
+                    "mode", "cleanup-old-package",
+                    "pluginId", mod.id,
+                    "pluginName", mod.displayName(),
+                    "oldVersion", mod.version,
+                    "newVersion", newVersion,
+                    "pluginsRoot", paths.physicalPluginsRoot.toString(),
+                    "backupsDir", paths.physicalBackupsDir.toString(),
+                    "oldPackageName", oldPackage.getFileName().toString(),
+                    "newPackageName", targetPackage.getFileName().toString(),
+                    "pid", ProcessHandle.current().pid(),
+                    "appCommand", appCommand,
+                    "packageFamily", packageFamily,
+                    "restart", settings.autoRestart,
+                    "backupEnabled", settings.backupEnabled,
+                    "createdAt", System.currentTimeMillis()
+            ));
+            Files.writeString(jobFile, jobJson, StandardCharsets.UTF_8);
+            writeInstallScript();
+            launchHelper(physicalJobFile);
+            String msg = "新版本文件已写入，但旧版 .spmod 被占用，已安排在关闭 Salt Player 后自动清理旧包（任务 " + jobId + "）。";
+            Log.info("[Install] " + msg + " pluginId=" + mod.id + " oldPackage=" + oldPackage.toAbsolutePath().normalize());
+            return new InstallOutcome(Status.DEFERRED, msg, null, null, jobId);
+        } catch (Exception failure) {
+            try {
+                Files.deleteIfExists(paths.updatesDir.resolve("pending-" + jobId + ".flag"));
+            } catch (IOException ignored) {
             }
-            if (movedOldDir && Files.exists(oldDirBackup) && oldDir != null) {
+            Log.error("[Install] 创建旧包延迟清理任务失败: pluginId=" + mod.id + " jobId=" + jobId
+                    + " oldPackage=" + oldPackage.toAbsolutePath().normalize(), failure);
+            UpdateError err = UpdateError.of("INS-OLD-PACKAGE-LOCKED",
+                    "新版本文件已写入，但旧版 .spmod 被占用且无法创建延迟清理任务: " + oldPackage.getFileName(),
+                    "请勿删除新版本文件；关闭 Salt Player 后手动移除旧包 " + oldPackage.toAbsolutePath().normalize(),
+                    cause != null ? cause : failure);
+            return new InstallOutcome(Status.FAILED, err.userMessage(), err, null, "");
+        }
+    }
+
+    private void preserveFailedRollbackBackup(Path backup, String jobId, ModInfo mod,
+                                              String newVersion, String source, Throwable cause) {
+        Log.error("[Install] 回滚失败，已强制保留恢复备份目录（不受 backupEnabled 影响）: pluginId="
+                + (mod != null ? mod.id : "") + " jobId=" + jobId
+                + " backup=" + (backup != null ? backup.toAbsolutePath().normalize() : "null")
+                + " exType=" + (cause != null ? cause.getClass().getName() : "none")
+                + " reason=" + (cause != null ? cause.getMessage() : ""), cause);
+        boolean written = backups.write(backup, jobId, mod, mod != null ? mod.version : "",
+                newVersion, source, BackupStore.STATUS_ROLLBACK_FAILED);
+        if (!written) {
+            Log.error("[Install] 写入 rollback_failed 元数据失败，备份目录仍受缺失/异常元数据保护，禁止自动清理: backup="
+                    + (backup != null ? backup.toAbsolutePath().normalize() : "null"), null);
+        }
+    }
+
+    /**
+     * OS-aware safe path equality check (handles Windows case-insensitivity, normalization,
+     * and symlinks without throwing when either file does not exist).
+     */
+    public static boolean isSamePath(Path a, Path b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        try {
+            Path na = a.toAbsolutePath().normalize();
+            Path nb = b.toAbsolutePath().normalize();
+            if (Files.exists(na) && Files.exists(nb)) {
+                try {
+                    return Files.isSameFile(na, nb);
+                } catch (IOException ignored) {
+                    // Fall through to normalized string comparison.
+                }
+            }
+            boolean isWindows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+            return isWindows
+                    ? na.toString().equalsIgnoreCase(nb.toString())
+                    : na.equals(nb);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean rollback(String pluginId, String jobId, Path backup,
+                             Path staging, Path oldDir, Path oldDirBackup, Path targetDir,
+                             Path targetDirBackup, Path targetPackage, Path oldPackage,
+                             Path oldPackageBackup, boolean movedOldDir, boolean movedTargetDir,
+                             boolean createdTargetDir, boolean createdTargetPackage) {
+        deleteRecursively(staging);
+        boolean allOk = true;
+        if (createdTargetDir && targetDir != null && Files.exists(targetDir)) {
+            try {
+                deleteRecursivelyStrict(targetDir);
+            } catch (IOException failure) {
+                allOk = false;
+                Log.error("[Install] 回滚删除新目录失败: pluginId=" + pluginId + " jobId=" + jobId
+                        + " backup=" + backup + " targetDir=" + targetDir
+                        + " exType=" + failure.getClass().getName() + " reason=" + failure.getMessage(), failure);
+            }
+        }
+        if (movedOldDir && Files.exists(oldDirBackup) && oldDir != null) {
+            try {
                 move(oldDirBackup, oldDir);
+            } catch (IOException failure) {
+                allOk = false;
+                Log.error("[Install] 回滚恢复旧目录失败: pluginId=" + pluginId + " jobId=" + jobId
+                        + " backup=" + backup + " oldDir=" + oldDir
+                        + " exType=" + failure.getClass().getName() + " reason=" + failure.getMessage(), failure);
             }
-            if (movedTargetDir && Files.exists(targetDirBackup)) {
+        }
+        if (movedTargetDir && Files.exists(targetDirBackup) && targetDir != null) {
+            try {
                 move(targetDirBackup, targetDir);
+            } catch (IOException failure) {
+                allOk = false;
+                Log.error("[Install] 回滚恢复目标目录失败: pluginId=" + pluginId + " jobId=" + jobId
+                        + " backup=" + backup + " targetDir=" + targetDir
+                        + " exType=" + failure.getClass().getName() + " reason=" + failure.getMessage(), failure);
             }
-            if (createdTargetPackage) {
+        }
+        if (createdTargetPackage && targetPackage != null) {
+            try {
                 Files.deleteIfExists(targetPackage);
+            } catch (IOException failure) {
+                allOk = false;
+                Log.error("[Install] 回滚删除新包失败: pluginId=" + pluginId + " jobId=" + jobId
+                        + " backup=" + backup + " targetPackage=" + targetPackage
+                        + " exType=" + failure.getClass().getName() + " reason=" + failure.getMessage(), failure);
             }
-            if (oldPackage != null && Files.isRegularFile(oldPackageBackup)) {
+        }
+        if (oldPackage != null && Files.isRegularFile(oldPackageBackup)) {
+            try {
                 Files.copy(oldPackageBackup, oldPackage, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException failure) {
+                allOk = false;
+                Log.error("[Install] 回滚恢复旧包失败: pluginId=" + pluginId + " jobId=" + jobId
+                        + " backup=" + backup + " oldPackage=" + oldPackage
+                        + " exType=" + failure.getClass().getName() + " reason=" + failure.getMessage(), failure);
             }
-        } catch (IOException failure) {
-            Log.error("安装回滚失败，请手动检查模组目录", failure);
+        }
+        return allOk;
+    }
+
+    private static void deleteRecursivelyStrict(Path path) throws IOException {
+        if (path == null || !Files.exists(path)) {
+            return;
+        }
+        List<Path> items;
+        try (Stream<Path> stream = Files.walk(path)) {
+            items = stream.sorted(Comparator.reverseOrder()).toList();
+        }
+        for (Path item : items) {
+            Files.deleteIfExists(item);
         }
     }
 
@@ -506,6 +699,7 @@ public final class InstallService {
         }
         try (Stream<Path> stream = Files.list(paths.backupsDir)) {
             List<Path> backups = stream.filter(Files::isDirectory)
+                    .filter(p -> !BackupStore.isProtectedBackup(p))
                     .sorted(Comparator.comparingLong(this::lastModified).reversed())
                     .toList();
             for (int i = Math.max(1, settings.maxBackups); i < backups.size(); i++) {
@@ -517,23 +711,23 @@ public final class InstallService {
     }
 
     public BackupStats backupStats() {
-        int entries = 0;
-        long bytes = 0;
-        try (Stream<Path> stream = Files.list(paths.backupsDir)) {
-            for (Path child : stream.toList()) {
-                entries++;
-                bytes += sizeOf(child);
-            }
-        } catch (IOException failure) {
-            Log.warn("读取备份统计失败: " + failure);
-        }
-        return new BackupStats(entries, bytes);
+        // Same read-only scanner as the restore window: valid traditional backups plus
+        // completed, integrity-verified hot-update guard backups. Cleanup policies are untouched.
+        BackupStore.ScanResult scan = backups.scan();
+        return new BackupStats(scan.count(), scan.totalBytes(), scan.error());
     }
 
     public int clearBackups() {
         int removed = 0;
         try (Stream<Path> stream = Files.list(paths.backupsDir)) {
             for (Path child : stream.toList()) {
+                if (BackupStore.isProtectedBackup(child)) {
+                    if (!dev.saltupdater.host.HotUpdateGuardStore.GUARD_DIR_NAME
+                            .equalsIgnoreCase(child.getFileName().toString())) {
+                        Log.warn("[Install] 保护异常/回滚失败备份，跳过自动清理: " + child.toAbsolutePath().normalize());
+                    }
+                    continue;
+                }
                 deleteRecursively(child);
                 removed++;
             }
@@ -772,6 +966,23 @@ public final class InstallService {
                         }
                     }
                 }
+                if ($job.mode -eq 'cleanup-old-package') {
+                    $root = $job.pluginsRoot
+                    if (-not (Test-Path -LiteralPath $root)) { throw ('plugins root missing: ' + $root) }
+                    if (-not (Safe-Name $job.oldPackageName)) { throw 'invalid old package name' }
+                    if (-not (Safe-Name $job.newPackageName)) { throw 'invalid new package name' }
+                    $oldPkg = Join-Path $root $job.oldPackageName
+                    $newPkg = Join-Path $root $job.newPackageName
+                    if ((Test-Path -LiteralPath $newPkg) -and ($oldPkg -ne $newPkg) -and (Test-Path -LiteralPath $oldPkg)) {
+                        Remove-Item -LiteralPath $oldPkg -Force
+                        Write-Log ('cleaned locked old package: ' + $oldPkg)
+                    }
+                    $ok = $true
+                    Write-Result 'ok' ('Cleaned old package for ' + $job.pluginName)
+                    Remove-Item -LiteralPath $pendingFile -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $jobDir -Recurse -Force -ErrorAction SilentlyContinue
+                    Write-Log ('job ' + $job.id + ' cleanup-old-package ok')
+                } else {
                 if (-not (Safe-Name $job.newDirName)) { throw 'invalid new directory name' }
                 if ($job.oldDirName -and -not (Safe-Name $job.oldDirName)) { throw 'invalid old directory name' }
                 $root = $job.pluginsRoot
@@ -819,6 +1030,7 @@ public final class InstallService {
                 if ($job.backupEnabled) {
                     try {
                         $backupMeta = Join-Path $backup 'backup.json'
+                        $backupMetaTmp = Join-Path $backup '.backup.json.tmp'
                         $backupJson = [ordered]@{
                             schema = 1
                             jobId = $job.id
@@ -832,8 +1044,10 @@ public final class InstallService {
                             package = 'old.spmod'
                             packagePresent = (Test-Path -LiteralPath $oldPkgBackup)
                         } | ConvertTo-Json -Compress
-                        Set-Content -LiteralPath $backupMeta -Value $backupJson -Encoding UTF8
+                        [System.IO.File]::WriteAllText($backupMetaTmp, $backupJson, $utf8)
+                        Move-Item -LiteralPath $backupMetaTmp -Destination $backupMeta -Force
                     } catch {
+                        Remove-Item -LiteralPath (Join-Path $backup '.backup.json.tmp') -Force -ErrorAction SilentlyContinue
                         Write-Log ('could not write backup metadata: ' + $_.Exception.Message)
                     }
                 }
@@ -844,32 +1058,77 @@ public final class InstallService {
                     Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
                 }
                 Write-Log ('job ' + $job.id + ' ok')
+                }
             } catch {
                 $message = $_.Exception.Message
-                $rollbackOk = $false
+                $rollbackOk = $true
                 Write-Log ('job ' + $job.id + ' failed: ' + $message)
                 try {
                     if ($newDir -and (Test-Path -LiteralPath $newDir) -and -not (Test-Path -LiteralPath $targetDirBackup)) {
                         Remove-Item -LiteralPath $newDir -Recurse -Force
                     }
+                } catch {
+                    $rollbackOk = $false
+                    Write-Log ('rollback remove newDir failed: ' + $_.Exception.Message)
+                }
+                try {
                     if (Test-Path -LiteralPath $oldDirBackup) {
                         Move-Item -LiteralPath $oldDirBackup -Destination $oldDir -Force
                     }
+                } catch {
+                    $rollbackOk = $false
+                    Write-Log ('rollback restore oldDir failed: ' + $_.Exception.Message)
+                }
+                try {
                     if (Test-Path -LiteralPath $targetDirBackup) {
                         Move-Item -LiteralPath $targetDirBackup -Destination $newDir -Force
                     }
+                } catch {
+                    $rollbackOk = $false
+                    Write-Log ('rollback restore targetDir failed: ' + $_.Exception.Message)
+                }
+                try {
                     if ($newPkg -and (Test-Path -LiteralPath $newPkg) -and $newPkg -ne $oldPkg) {
-                        Remove-Item -LiteralPath $newPkg -Force -ErrorAction SilentlyContinue
+                        Remove-Item -LiteralPath $newPkg -Force
                     }
+                } catch {
+                    $rollbackOk = $false
+                    Write-Log ('rollback remove newPkg failed: ' + $_.Exception.Message)
+                }
+                try {
                     if ($oldPkgBackup -and (Test-Path -LiteralPath $oldPkgBackup) -and $oldPkg) {
                         Copy-Item -LiteralPath $oldPkgBackup -Destination $oldPkg -Force
                     }
-                    $rollbackOk = $true
                 } catch {
-                    Write-Log ('rollback failed: ' + $_.Exception.Message)
+                    $rollbackOk = $false
+                    Write-Log ('rollback restore oldPkg failed: ' + $_.Exception.Message)
                 }
-                if (-not $job.backupEnabled) {
+                if ($rollbackOk -and -not $job.backupEnabled) {
                     Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+                } elseif (-not $rollbackOk -and (Test-Path -LiteralPath $backup)) {
+                    try {
+                        $backupMeta = Join-Path $backup 'backup.json'
+                        $backupMetaTmp = Join-Path $backup '.backup.json.tmp'
+                        $backupJson = [ordered]@{
+                            schema = 1
+                            jobId = $job.id
+                            pluginId = $job.pluginId
+                            pluginName = $job.pluginName
+                            oldVersion = $job.oldVersion
+                            newVersion = $job.newVersion
+                            createdAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                            source = 'deferred'
+                            status = 'rollback_failed'
+                            package = 'old.spmod'
+                            packagePresent = (Test-Path -LiteralPath $oldPkgBackup)
+                        } | ConvertTo-Json -Compress
+                        [System.IO.File]::WriteAllText($backupMetaTmp, $backupJson, $utf8)
+                        Move-Item -LiteralPath $backupMetaTmp -Destination $backupMeta -Force
+                        Write-Log ('preserved rollback_failed backup: ' + $backup)
+                    } catch {
+                        Remove-Item -LiteralPath (Join-Path $backup '.backup.json.tmp') -Force -ErrorAction SilentlyContinue
+                        Write-Log ('could not write rollback_failed metadata (backup still preserved): ' + $_.Exception.Message)
+                    }
                 }
                 Write-Result 'error' $message
                 Remove-Item -LiteralPath $pendingFile -Force -ErrorAction SilentlyContinue

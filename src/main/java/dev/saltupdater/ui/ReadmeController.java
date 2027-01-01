@@ -38,6 +38,9 @@ public final class ReadmeController {
     private final AtomicBoolean disposed = new AtomicBoolean();
     private final AtomicReference<CompletableFuture<?>> activeFuture = new AtomicReference<>();
     private volatile ReadmeState currentState;
+    private volatile String lastRootRepoFullName = "";
+    private volatile String lastRootRepoHtmlUrl = "";
+    private volatile String lastRootInitialWebUrl = "";
 
     public ReadmeController(ReadmeRepository repository, UiDispatcher uiDispatcher) {
         this(repository, uiDispatcher, ForkJoinPool.commonPool());
@@ -113,6 +116,9 @@ public final class ReadmeController {
         if (disposed.get()) {
             return;
         }
+        this.lastRootRepoFullName = repoFullName == null ? "" : repoFullName;
+        this.lastRootRepoHtmlUrl = repoHtmlUrl == null ? "" : repoHtmlUrl;
+        this.lastRootInitialWebUrl = initialWebUrl == null ? "" : initialWebUrl;
         String slug = extractSlug(repoFullName, repoHtmlUrl);
         String safeRepoUrl = repoHtmlUrl == null ? "" : repoHtmlUrl.trim();
         if (safeRepoUrl.isEmpty() && !slug.isEmpty()) {
@@ -160,27 +166,8 @@ public final class ReadmeController {
                 0,
                 false));
 
-        CompletableFuture<ReadmeRepository.FetchResult> future = CompletableFuture.supplyAsync(() -> {
-            String[] candidates = {
-                    "https://raw.githubusercontent.com/" + slug + "/HEAD/README.md",
-                    "https://raw.githubusercontent.com/" + slug + "/main/README.md",
-                    "https://raw.githubusercontent.com/" + slug + "/master/README.md",
-                    "https://raw.githubusercontent.com/" + slug + "/HEAD/readme.md",
-                    "https://raw.githubusercontent.com/" + slug + "/main/README.zh-CN.md"
-            };
-            ReadmeRepository.FetchResult last = null;
-            for (String url : candidates) {
-                ReadmeRepository.FetchResult res = repository.fetchRawMarkdown(url);
-                if (res != null && res.isSuccess()) {
-                    return res;
-                }
-                last = res;
-                if (res != null && res.outcome() == ReadmeRepository.Outcome.NETWORK_ERROR) {
-                    break;
-                }
-            }
-            return last != null ? last : ReadmeRepository.FetchResult.httpError(404, "未找到仓库 README.md");
-        }, ioExecutor);
+        CompletableFuture<ReadmeRepository.FetchResult> future = CompletableFuture.supplyAsync(
+                () -> repository.fetchRepoReadme(slug, "reader"), ioExecutor);
         activeFuture.set(future);
 
         future.whenComplete((result, err) -> uiDispatcher.dispatch(() -> {
@@ -236,6 +223,27 @@ public final class ReadmeController {
                     0,
                     false));
         }));
+    }
+
+    /**
+     * Automatically reloads the root README if this controller is currently in
+     * {@link ReadmeState.Status#ERROR} state (for example, after the user updates
+     * an expired GitHub Token). Never discards an already-loaded document.
+     */
+    public boolean reloadIfError() {
+        if (disposed.get()) {
+            return false;
+        }
+        ReadmeState snap = currentState;
+        if (snap == null || snap.status() != ReadmeState.Status.ERROR) {
+            return false;
+        }
+        if ((lastRootRepoFullName == null || lastRootRepoFullName.isBlank())
+                && (lastRootRepoHtmlUrl == null || lastRootRepoHtmlUrl.isBlank())) {
+            return false;
+        }
+        loadRootReadme(lastRootRepoFullName, lastRootRepoHtmlUrl, lastRootInitialWebUrl);
+        return true;
     }
 
     private static String extractSlug(String repoFullName, String repoHtmlUrl) {

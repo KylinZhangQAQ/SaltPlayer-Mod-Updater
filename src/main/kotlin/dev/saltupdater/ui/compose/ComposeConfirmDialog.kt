@@ -394,6 +394,7 @@ private fun ConfirmReleaseNotesDialogContent(
     val typo = LocalSaltTypography.current
     val scope = rememberCoroutineScope()
     val scroll = rememberScrollState()
+    var lightboxImage by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     var loading by remember { mutableStateOf(releaseLoader != null) }
     var loadError by remember { mutableStateOf("") }
@@ -471,7 +472,12 @@ private fun ConfirmReleaseNotesDialogContent(
     }
     val openHref: (String) -> Unit = { href ->
         val trimmed = href.trim()
-        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+        if (MarkdownDocument.clickKindForLink(trimmed) == MarkdownDocument.ClickKind.IMAGE) {
+            val resolvedImage = MarkdownDocument.resolveImage(trimmed, repoHtmlUrl)
+            if (resolvedImage.isNotBlank()) {
+                lightboxImage = resolvedImage to markdownImageLinkAlt(trimmed)
+            }
+        } else if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
             DesktopUtil.open(trimmed)
         } else if (repoHtmlUrl.isNotBlank() && trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
             val base = repoHtmlUrl.trimEnd('/')
@@ -487,7 +493,14 @@ private fun ConfirmReleaseNotesDialogContent(
             .onPreviewKeyEvent { evt ->
                 if (evt.type == KeyEventType.KeyDown) {
                     when (evt.key) {
-                        Key.Escape -> { onCancel(); true }
+                        Key.Escape -> {
+                            if (lightboxImage != null) {
+                                lightboxImage = null
+                            } else {
+                                onCancel()
+                            }
+                            true
+                        }
                         Key.Enter, Key.NumPadEnter -> { onConfirm(); true }
                         else -> false
                     }
@@ -607,13 +620,14 @@ private fun ConfirmReleaseNotesDialogContent(
                                             badges = ri.badges,
                                             repoHtmlUrl = repoHtmlUrl,
                                             mediaByteCache = cache,
-                                            onLinkClick = openHref
+                                            onImageClick = { url, alt -> lightboxImage = url to alt }
                                         )
                                         is MarkdownRenderItem.Single -> MarkdownBlockItem(
                                             block = ri.block,
                                             repoHtmlUrl = repoHtmlUrl,
                                             mediaByteCache = cache,
-                                            onLinkClick = openHref
+                                            onLinkClick = openHref,
+                                            onImageClick = { url, alt -> lightboxImage = url to alt }
                                         )
                                     }
                                 }
@@ -622,6 +636,15 @@ private fun ConfirmReleaseNotesDialogContent(
                                 scrollState = scroll,
                                 modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight()
                             )
+                            val activeImage = lightboxImage
+                            if (activeImage != null) {
+                                SaltImageLightboxOverlay(
+                                    imageUrl = activeImage.first,
+                                    altText = activeImage.second,
+                                    mediaByteCache = cache,
+                                    onDismiss = { lightboxImage = null }
+                                )
+                            }
                         }
                     }
                 }

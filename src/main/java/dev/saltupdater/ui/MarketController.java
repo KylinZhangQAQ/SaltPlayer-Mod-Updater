@@ -78,8 +78,16 @@ public final class MarketController {
     private final Object stateLock = new Object();
     private final CopyOnWriteArrayList<Consumer<MarketState>> observers = new CopyOnWriteArrayList<>();
 
+    private record InstalledEntry(
+            String version,
+            MarketItemSnapshot.InstallStatus status,
+            String detail,
+            boolean updateAvailable) {
+    }
+
     private long searchGeneration = 0L;
     private long searchRevision = 0L;
+    private long installedSyncGeneration = 0L;
     private String query = "";
     private String sourceFilter = "ALL";
     private String category = "ALL";
@@ -92,10 +100,10 @@ public final class MarketController {
     private List<SteamItem> rawSteam = List.of();
     private final Map<String, GitHubRepoItem> githubByKey = new HashMap<>();
     private final Map<String, SteamItem> steamByKey = new HashMap<>();
-    private final Map<String, String> installedBySlug = new HashMap<>();
-    private final Map<String, String> installedByName = new HashMap<>();
-    private final Map<String, Boolean> updateAvailBySlug = new HashMap<>();
-    private final Map<String, Boolean> updateAvailByName = new HashMap<>();
+    private final Map<String, InstalledEntry> installedBySlug = new HashMap<>();
+    private final Map<String, InstalledEntry> installedByName = new HashMap<>();
+    private final Map<String, InstalledEntry> recentOutcomeBySlug = new HashMap<>();
+    private final Map<String, InstalledEntry> recentOutcomeByName = new HashMap<>();
     private DownloadManagerState latestDownloadState = DownloadManagerState.empty();
     private String selectedKey = "";
     private String githubError = "";
@@ -105,6 +113,7 @@ public final class MarketController {
     private DownloadManagerController.Subscription downloadSub;
     private final AtomicLong publishedCount = new AtomicLong();
     private final AtomicLong staleDroppedCount = new AtomicLong();
+    private final AtomicLong staleInstalledSyncDroppedCount = new AtomicLong();
 
     public MarketController(
             DownloadManagerController downloadController,
@@ -129,6 +138,22 @@ public final class MarketController {
 
     public long staleDroppedCount() {
         return staleDroppedCount.get();
+    }
+
+    public long staleInstalledSyncDroppedCount() {
+        return staleInstalledSyncDroppedCount.get();
+    }
+
+    public long installedSyncGeneration() {
+        synchronized (stateLock) {
+            return installedSyncGeneration;
+        }
+    }
+
+    public long nextInstalledSyncGeneration() {
+        synchronized (stateLock) {
+            return ++installedSyncGeneration;
+        }
     }
 
     public boolean isAttachedToDownloadController() {
@@ -166,30 +191,61 @@ public final class MarketController {
 
     /** Synchronizes installed plugin state from InstalledList / UpdateService rows. */
     public void syncInstalledRows(List<ModRow> rows) {
+        syncInstalledRows(rows, null, -1L);
+    }
+
+    /**
+     * Synchronizes installed plugin state fused with live host PF4J runtime states, guarded by a
+     * monotonic {@code syncGeneration} so older async scan results never overwrite newer state.
+     * Pass {@code syncGeneration < 0} to unconditionally advance the generation.
+     */
+    public boolean syncInstalledRows(
+            List<ModRow> rows,
+            Map<String, dev.saltupdater.host.NativePluginImportAdapter.HostPluginRuntimeInfo> hostRuntimeMap,
+            long syncGeneration) {
         MarketState next;
         boolean changed;
         synchronized (stateLock) {
+            if (syncGeneration >= 0L && syncGeneration < installedSyncGeneration) {
+                staleInstalledSyncDroppedCount.incrementAndGet();
+                return false;
+            }
+            if (syncGeneration >= 0L) {
+                installedSyncGeneration = syncGeneration;
+            } else {
+                installedSyncGeneration++;
+            }
             installedBySlug.clear();
             installedByName.clear();
-            updateAvailBySlug.clear();
-            updateAvailByName.clear();
             if (rows != null) {
                 for (ModRow row : rows) {
                     if (row == null || row.mod == null) continue;
                     ModRow.StateSnapshot snap = row.liveSnapshot();
-                    String ver = row.mod.version == null ? "" : row.mod.version;
+                    dev.saltupdater.host.NativePluginImportAdapter.HostPluginRuntimeInfo rt =
+                            hostRuntimeMap != null ? hostRuntimeMap.get(row.mod.id) : null;
+                    String ver = (rt != null && rt.version() != null && !rt.version().isBlank())
+                            ? rt.version()
+                            : (row.mod.version == null ? "" : row.mod.version);
                     String repo = snap.repoUrl().isBlank() ? row.mod.repoCandidate() : snap.repoUrl();
                     String slug = extractSlug(repo);
                     boolean hasUpd = row.hasUpdate() && !snap.ignored();
+                    MarketItemSnapshot.InstallStatus st = resolveInstallStatus(row.mod.enabled, rt);
+                    String detail = (st == MarketItemSnapshot.InstallStatus.FAILED && rt != null)
+                            ? rt.failureMessage() : "";
+                    InstalledEntry entry = new InstalledEntry(ver, st, detail, hasUpd);
                     if (!slug.isEmpty()) {
                         String key = slug.toLowerCase(Locale.ROOT);
-                        installedBySlug.put(key, ver);
-                        updateAvailBySlug.put(key, hasUpd);
+                        installedBySlug.put(key, entry);
+                        if (st.isInstalled()) {
+                            recentOutcomeBySlug.remove(key);
+                        }
                     }
                     if (row.mod.displayName() != null && !row.mod.displayName().isBlank()) {
                         String nameKey = row.mod.displayName().trim().toLowerCase(Locale.ROOT);
-                        installedByName.put(nameKey, ver);
-                        updateAvailByName.put(nameKey, hasUpd);
+                        installedByName.put(nameKey, entry);
+                        if (st.isInstalled()) {
+                            recentOutcomeByName.remove(nameKey);
+                        }
                     }
                 }
             }
@@ -198,6 +254,73 @@ public final class MarketController {
             if (changed) currentState = next;
         }
         if (changed) publish(next);
+        return true;
+    }
+
+    /**
+     * Records an authoritative native hot-install / hot-update outcome directly (advancing
+     * {@code installedSyncGeneration} so any in-flight older disk scan cannot overwrite it).
+     */
+    public long recordHostInstallOutcome(
+            String repoUrlOrSlug,
+            String displayName,
+            String version,
+            MarketItemSnapshot.InstallStatus status,
+            String detail) {
+        MarketState next;
+        boolean changed;
+        long gen;
+        synchronized (stateLock) {
+            gen = ++installedSyncGeneration;
+            String slug = extractSlug(repoUrlOrSlug);
+            if (slug.isEmpty() && repoUrlOrSlug != null && repoUrlOrSlug.contains("/")) {
+                slug = repoUrlOrSlug.trim();
+            }
+            MarketItemSnapshot.InstallStatus safeStatus = status != null
+                    ? status : MarketItemSnapshot.InstallStatus.NOT_INSTALLED;
+            InstalledEntry entry = new InstalledEntry(
+                    version == null ? "" : version,
+                    safeStatus,
+                    detail == null ? "" : detail,
+                    false
+            );
+            if (!slug.isEmpty()) {
+                String key = slug.toLowerCase(Locale.ROOT);
+                if (safeStatus == MarketItemSnapshot.InstallStatus.NOT_INSTALLED) {
+                    recentOutcomeBySlug.remove(key);
+                } else {
+                    recentOutcomeBySlug.put(key, entry);
+                }
+            }
+            if (displayName != null && !displayName.isBlank()) {
+                String nameKey = displayName.trim().toLowerCase(Locale.ROOT);
+                if (safeStatus == MarketItemSnapshot.InstallStatus.NOT_INSTALLED) {
+                    recentOutcomeByName.remove(nameKey);
+                } else {
+                    recentOutcomeByName.put(nameKey, entry);
+                }
+            }
+            next = rebuildStateLocked();
+            changed = !next.sameVisualState(currentState);
+            if (changed) currentState = next;
+        }
+        if (changed) publish(next);
+        return gen;
+    }
+
+    private static MarketItemSnapshot.InstallStatus resolveInstallStatus(
+            boolean diskEnabled,
+            dev.saltupdater.host.NativePluginImportAdapter.HostPluginRuntimeInfo rt) {
+        if (rt != null && rt.state() != null) {
+            return switch (rt.state()) {
+                case STARTED -> MarketItemSnapshot.InstallStatus.INSTALLED_STARTED;
+                case FAILED -> MarketItemSnapshot.InstallStatus.FAILED;
+                default -> MarketItemSnapshot.InstallStatus.INSTALLED_DISABLED;
+            };
+        }
+        return diskEnabled
+                ? MarketItemSnapshot.InstallStatus.INSTALLED_STARTED
+                : MarketItemSnapshot.InstallStatus.INSTALLED_DISABLED;
     }
 
     /**
@@ -278,6 +401,33 @@ public final class MarketController {
     /** Refreshes the full GitHub + Steam catalog from network while preserving the current query. */
     public long refresh() {
         return refreshCatalogPreservingQuery();
+    }
+
+    /** Drops the in-memory full catalog so a subsequent refresh cannot filter stale data. */
+    public void clearCatalogCache() {
+        synchronized (stateLock) {
+            rawGithub = List.of();
+            rawSteam = List.of();
+            githubByKey.clear();
+            steamByKey.clear();
+            catalogLoaded = false;
+            localFilterActive = false;
+        }
+    }
+
+    /**
+     * Clears the in-memory market catalog and reloads both sources from the
+     * network. Existing search generation guards discard pre-clear responses.
+     */
+    public void clearCatalogCacheAndRefresh() {
+        clearCatalogCache();
+        refresh();
+    }
+
+    public boolean isCatalogLoaded() {
+        synchronized (stateLock) {
+            return catalogLoaded;
+        }
     }
 
     private long refreshCatalogPreservingQuery() {
@@ -431,11 +581,37 @@ public final class MarketController {
         }
     }
 
-    /** Fetches historical GitHub Releases for a market item via Actions. */
+    /** Explicitly opens the Steam Workshop page for a Steam market item. */
+    public void triggerOpenSteam(String itemKey) {
+        SteamItem st;
+        synchronized (stateLock) {
+            st = steamByKey.get(itemKey);
+        }
+        if (st != null) {
+            actions.onOpenSteam(st);
+        }
+    }
+
+    /**
+     * Explicitly triggers GitHub Release installation for either a GitHub market item
+     * or a Steam Workshop item that has a recognized linked GitHub repository.
+     * Always reuses {@link Actions#onInstallGitHub(GitHubRepoItem)}.
+     */
+    public void triggerInstallFromGitHub(String itemKey) {
+        GitHubRepoItem gh;
+        synchronized (stateLock) {
+            gh = resolveGitHubTargetLocked(itemKey);
+        }
+        if (gh != null) {
+            actions.onInstallGitHub(gh);
+        }
+    }
+
+    /** Fetches historical GitHub Releases for a GitHub item or a Steam item with a linked GitHub repo. */
     public CompletableFuture<List<ReleaseInfo>> fetchReleasesForItem(String itemKey) {
         GitHubRepoItem gh;
         synchronized (stateLock) {
-            gh = githubByKey.get(itemKey);
+            gh = resolveGitHubTargetLocked(itemKey);
         }
         if (gh == null) {
             return CompletableFuture.completedFuture(List.of());
@@ -444,19 +620,55 @@ public final class MarketController {
         return future != null ? future : CompletableFuture.completedFuture(List.of());
     }
 
-    /** Triggers installation of a specific historical Release for a GitHub market item. */
+    /** Triggers installation of a specific historical Release for a GitHub or Steam-linked GitHub item. */
     public void triggerInstallRelease(String itemKey, ReleaseInfo release) {
         if (release == null) {
-            triggerPrimaryAction(itemKey);
+            triggerInstallFromGitHub(itemKey);
             return;
         }
         GitHubRepoItem gh;
         synchronized (stateLock) {
-            gh = githubByKey.get(itemKey);
+            gh = resolveGitHubTargetLocked(itemKey);
         }
         if (gh != null) {
             actions.onInstallGitHubRelease(gh, release);
         }
+    }
+
+    private GitHubRepoItem resolveGitHubTargetLocked(String itemKey) {
+        if (itemKey == null || itemKey.isBlank()) {
+            return null;
+        }
+        GitHubRepoItem direct = githubByKey.get(itemKey);
+        if (direct != null) {
+            return direct;
+        }
+        SteamItem st = steamByKey.get(itemKey);
+        if (st == null) {
+            return null;
+        }
+        dev.saltupdater.core.RepoStore.GitHubRepo repo = st.githubRepo();
+        if (repo == null) {
+            return null;
+        }
+        String slugLower = repo.slug().toLowerCase(Locale.ROOT);
+        for (GitHubRepoItem candidate : rawGithub) {
+            if (candidate != null && candidate.repo() != null
+                    && slugLower.equals(candidate.repo().slug().toLowerCase(Locale.ROOT))) {
+                return candidate;
+            }
+        }
+        return new GitHubRepoItem(
+                repo.owner(),
+                repo.name(),
+                repo.slug(),
+                st.snippet(220),
+                0,
+                st.updatedText(),
+                repo.htmlUrl(),
+                st.previewUrl() == null ? "" : st.previewUrl(),
+                repo
+        );
     }
 
     public void triggerOpenDetail(String itemKey) {
@@ -560,15 +772,21 @@ public final class MarketController {
                 }
                 String slug = item.repo() != null ? item.repo().slug() : item.fullName();
                 String slugKey = slug == null ? "" : slug.toLowerCase(Locale.ROOT);
-                String instVer = installedBySlug.getOrDefault(slugKey,
-                        installedByName.getOrDefault(item.name().toLowerCase(Locale.ROOT), ""));
-                boolean installed = !instVer.isEmpty();
-                boolean hasUpd = installed && (Boolean.TRUE.equals(updateAvailBySlug.get(slugKey))
-                        || Boolean.TRUE.equals(updateAvailByName.get(item.name().toLowerCase(Locale.ROOT))));
+                String nameKey = item.name() == null ? "" : item.name().toLowerCase(Locale.ROOT);
+                InstalledEntry matched = installedBySlug.get(slugKey);
+                if (matched == null) matched = installedByName.get(nameKey);
+                if (matched == null) matched = recentOutcomeBySlug.get(slugKey);
+                if (matched == null) matched = recentOutcomeByName.get(nameKey);
+                MarketItemSnapshot.InstallStatus instStatus = matched != null
+                        ? matched.status() : MarketItemSnapshot.InstallStatus.NOT_INSTALLED;
+                String instVer = matched != null ? matched.version() : "";
+                String instDetail = matched != null ? matched.detail() : "";
+                boolean hasUpd = instStatus.isInstalled() && matched != null && matched.updateAvailable();
                 DownloadTaskSnapshot dl = findActiveDownloadLocked(item.name());
                 boolean dlActive = dl != null && dl.status() == ModRow.Status.DOWNLOADING;
                 int dlPct = dlActive ? dl.percent() : -1;
-                MarketItemSnapshot snap = MarketItemSnapshot.fromGitHub(item, installed, instVer, hasUpd, dlActive, dlPct);
+                MarketItemSnapshot snap = MarketItemSnapshot.fromGitHub(
+                        item, instStatus, instVer, instDetail, hasUpd, dlActive, dlPct);
                 ghSnaps.add(snap);
                 githubByKey.put(snap.itemKey, item);
                 if (applyLocalSearch) relevanceScores.put(snap.itemKey, score);
@@ -588,9 +806,23 @@ public final class MarketController {
                     if (!mr.matched()) continue;
                     score = mr.score();
                 }
-                String instVer = installedByName.getOrDefault(
-                        item.title() == null ? "" : item.title().trim().toLowerCase(Locale.ROOT), "");
-                MarketItemSnapshot snap = MarketItemSnapshot.fromSteam(item, !instVer.isEmpty(), instVer);
+                dev.saltupdater.core.RepoStore.GitHubRepo linkedRepo = item.githubRepo();
+                String linkedSlugKey = linkedRepo != null ? linkedRepo.slug().toLowerCase(Locale.ROOT) : "";
+                String stNameKey = item.title() == null ? "" : item.title().trim().toLowerCase(Locale.ROOT);
+                InstalledEntry stMatched = !linkedSlugKey.isEmpty() ? installedBySlug.get(linkedSlugKey) : null;
+                if (stMatched == null) stMatched = installedByName.get(stNameKey);
+                if (stMatched == null && !linkedSlugKey.isEmpty()) stMatched = recentOutcomeBySlug.get(linkedSlugKey);
+                if (stMatched == null) stMatched = recentOutcomeByName.get(stNameKey);
+                MarketItemSnapshot.InstallStatus stStatus = stMatched != null
+                        ? stMatched.status() : MarketItemSnapshot.InstallStatus.NOT_INSTALLED;
+                String instVer = stMatched != null ? stMatched.version() : "";
+                String instDetail = stMatched != null ? stMatched.detail() : "";
+                boolean hasUpd = stStatus.isInstalled() && stMatched != null && stMatched.updateAvailable();
+                DownloadTaskSnapshot dl = linkedRepo != null ? findActiveDownloadLocked(linkedRepo.name()) : null;
+                boolean dlActive = dl != null && dl.status() == ModRow.Status.DOWNLOADING;
+                int dlPct = dlActive ? dl.percent() : -1;
+                MarketItemSnapshot snap = MarketItemSnapshot.fromSteam(
+                        item, stStatus, instVer, instDetail, hasUpd, dlActive, dlPct);
                 stSnaps.add(snap);
                 steamByKey.put(snap.itemKey, item);
                 if (applyLocalSearch) relevanceScores.put(snap.itemKey, score);

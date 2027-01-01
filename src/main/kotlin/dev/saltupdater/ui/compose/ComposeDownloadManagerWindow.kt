@@ -195,14 +195,31 @@ private fun DownloadManagerScreen(
     var state by remember { mutableStateOf(controller.state()) }
     val listState = rememberLazyListState()
 
-    // Subscribe to DownloadManagerController; unsubscribe cleanly on dispose
-    DisposableEffect(controller) {
+    // Subscribe to DownloadManagerController; reconcile permission states on window focus return
+    DisposableEffect(controller, handle.window) {
         val sub = controller.subscribe(Consumer<DownloadManagerState> { next ->
             if (!handle.isDisposed()) {
                 state = next
             }
         })
+        val focusAdapter = object : java.awt.event.WindowAdapter() {
+            override fun windowActivated(e: java.awt.event.WindowEvent?) {
+                if (!handle.isDisposed()) {
+                    controller.reconcilePermissionStates(true)
+                }
+            }
+
+            override fun windowGainedFocus(e: java.awt.event.WindowEvent?) {
+                if (!handle.isDisposed()) {
+                    controller.reconcilePermissionStates(true)
+                }
+            }
+        }
+        handle.window.addWindowListener(focusAdapter)
+        handle.window.addWindowFocusListener(focusAdapter)
         onDispose {
+            handle.window.removeWindowListener(focusAdapter)
+            handle.window.removeWindowFocusListener(focusAdapter)
             sub.cancel()
         }
     }
@@ -269,6 +286,7 @@ private fun DownloadManagerScreen(
                         DownloadTaskCard(
                             task = task,
                             onCancel = { controller.cancelTask(task.taskId) },
+                            onAuthorize = { controller.triggerAuthorize(task.taskId) },
                             onRemove = { controller.removeTask(task.taskId) }
                         )
                     }
@@ -301,18 +319,26 @@ private fun DownloadManagerScreen(
 private fun DownloadTaskCard(
     task: DownloadTaskSnapshot,
     onCancel: () -> Unit,
+    onAuthorize: () -> Unit,
     onRemove: () -> Unit
 ) {
     val colors = LocalSaltColors.current
     val typo = LocalSaltTypography.current
     val shape = RoundedCornerShape(12.dp)
 
-    val statusColor = when (task.status) {
-        ModRow.Status.DOWNLOADING, ModRow.Status.INSTALLING -> colors.accentBlue
-        ModRow.Status.INSTALLED, ModRow.Status.UP_TO_DATE, ModRow.Status.DOWNLOADED -> colors.success
-        ModRow.Status.ERROR -> colors.danger
-        ModRow.Status.CANCELLED -> colors.warning
-        else -> colors.muted
+    val statusColor = when (task.permissionState) {
+        DownloadTaskSnapshot.PermissionAuthState.WAITING_PERMISSION -> colors.warning
+        DownloadTaskSnapshot.PermissionAuthState.AUTHORIZING,
+        DownloadTaskSnapshot.PermissionAuthState.AUTHORIZED -> colors.accentBlue
+        DownloadTaskSnapshot.PermissionAuthState.STARTED -> colors.success
+        DownloadTaskSnapshot.PermissionAuthState.FAILED -> colors.danger
+        else -> when (task.status) {
+            ModRow.Status.DOWNLOADING, ModRow.Status.INSTALLING -> colors.accentBlue
+            ModRow.Status.INSTALLED, ModRow.Status.UP_TO_DATE, ModRow.Status.DOWNLOADED -> colors.success
+            ModRow.Status.ERROR -> colors.danger
+            ModRow.Status.CANCELLED -> colors.warning
+            else -> colors.muted
+        }
     }
     val pctText = if (task.percent >= 0) "${task.percent}%" else "-"
     val pctColor = if (task.percent >= 0) colors.accentBlue else colors.textFaint
@@ -377,13 +403,28 @@ private fun DownloadTaskCard(
 
         Spacer(Modifier.width(12.dp))
 
-        // Right action button (Cancel when downloading, Remove otherwise)
+        // Right action buttons: Cancel when downloading; Go Authorize + Remove when waiting permission; Remove otherwise
         if (task.canCancel) {
             SaltButton(
                 text = if (task.cancelling) "取消中" else "取消",
                 enabled = !task.cancelling,
                 onClick = onCancel
             )
+        } else if (task.canAuthorize()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SaltButton(
+                    text = if (task.permissionState == DownloadTaskSnapshot.PermissionAuthState.AUTHORIZING) "打开授权页" else "前往授权",
+                    primary = true,
+                    onClick = onAuthorize
+                )
+                SaltButton(
+                    text = "移除",
+                    onClick = onRemove
+                )
+            }
         } else {
             SaltButton(
                 text = "移除",

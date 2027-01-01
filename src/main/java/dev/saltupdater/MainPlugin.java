@@ -13,6 +13,9 @@ import dev.saltupdater.core.Log;
 import dev.saltupdater.core.RepoStore;
 import dev.saltupdater.core.Settings;
 import dev.saltupdater.core.UpdateService;
+import dev.saltupdater.host.HostNavigationBridge;
+import dev.saltupdater.host.HostNavigatorCapture;
+import dev.saltupdater.host.HostWindowFinder;
 import dev.saltupdater.ui.ProductionWindowCoordinator;
 
 import javax.swing.SwingUtilities;
@@ -31,6 +34,9 @@ public final class MainPlugin extends SpwPlugin {
     private volatile Consumer<ConfigHelper> configListener;
     private volatile AutoCloseable hotkeyHandle;
     private volatile AutoCloseable titlebarEntry;
+    private volatile HostNavigatorCapture navigatorCapture;
+    private volatile HostWindowFinder hostWindowFinder;
+    private volatile HostNavigationBridge hostNavigationBridge;
     private volatile javax.swing.Timer openOnStartTimer;
 
     public MainPlugin(PluginContext pluginContext) {
@@ -72,6 +78,7 @@ public final class MainPlugin extends SpwPlugin {
             if (settings.titlebarButton) {
                 titlebarEntry = NativeTitlebar.install(paths.dataDir);
             }
+            initHostNavigation();
             if (settings.openOnStart) {
                 Log.info("openOnStart=true，准备打开更新中心窗口（不触发启动自动贺卡弹窗）");
                 javax.swing.Timer timer = new javax.swing.Timer(1200, event -> openWindow(false, false));
@@ -173,6 +180,7 @@ public final class MainPlugin extends SpwPlugin {
                 // Ignore.
             }
         }
+        teardownHostNavigation();
         UpdateService currentService = service;
         service = null;
         if (currentService != null) {
@@ -394,5 +402,51 @@ public final class MainPlugin extends SpwPlugin {
 
     public Settings settings() {
         return settings;
+    }
+
+    public HostNavigatorCapture navigatorCapture() {
+        return navigatorCapture;
+    }
+
+    public HostWindowFinder hostWindowFinder() {
+        return hostWindowFinder;
+    }
+
+    public HostNavigationBridge hostNavigationBridge() {
+        return hostNavigationBridge;
+    }
+
+    private void initHostNavigation() {
+        try {
+            ClassLoader hostCl = WorkshopApi.class.getClassLoader();
+            String spwVer = getPluginContext() != null ? getPluginContext().getSpwVersion() : "unknown";
+            HostNavigatorCapture cap = new HostNavigatorCapture();
+            HostWindowFinder finder = new HostWindowFinder(hostCl);
+            HostNavigationBridge bridge = new HostNavigationBridge(cap, finder, hostCl, spwVer);
+            this.navigatorCapture = cap;
+            this.hostWindowFinder = finder;
+            this.hostNavigationBridge = bridge;
+            cap.register(paths != null ? paths.dataDir : null);
+        } catch (Throwable failure) {
+            Log.warn("[HostNav] 初始化宿主导航能力失败（不影响插件其余功能）: " + failure);
+        }
+    }
+
+    private void teardownHostNavigation() {
+        HostNavigatorCapture cap = navigatorCapture;
+        navigatorCapture = null;
+        if (cap != null) {
+            try {
+                cap.unregister();
+            } catch (Throwable ignored) {
+                // Ignore on shutdown.
+            }
+        }
+        HostWindowFinder finder = hostWindowFinder;
+        hostWindowFinder = null;
+        if (finder != null) {
+            finder.reset();
+        }
+        hostNavigationBridge = null;
     }
 }

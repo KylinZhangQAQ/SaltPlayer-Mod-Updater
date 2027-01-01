@@ -1,7 +1,9 @@
 package dev.saltupdater.core;
 
 import java.awt.Desktop;
+import java.awt.HeadlessException;
 import java.awt.Toolkit;
+import java.awt.datatransfer.Clipboard;
 import java.awt.datatransfer.StringSelection;
 import java.net.URI;
 import java.nio.file.Files;
@@ -94,58 +96,62 @@ public final class DesktopUtil {
         if (target == null) {
             return false;
         }
-        return openExistingFolder(target);
+        return FileExplorerService.getDefault()
+                .openDirectory(target, FileExplorerService.DirectoryPolicy.EXISTING_ONLY, null, "文件夹")
+                .success();
     }
 
     /** Opens a folder, creating the requested directory first when possible. */
     public static boolean openFolderRobust(Path requested, Path fallback) {
-        Path target = requested;
-        try {
-            if (target != null && !Files.isDirectory(target)) {
-                Files.createDirectories(target);
+        if (requested != null) {
+            FileExplorerService.OpenResult res = FileExplorerService.getDefault().openDirectory(
+                    requested, FileExplorerService.DirectoryPolicy.PLUGIN_MANAGED_AUTO_CREATE, null, "目录");
+            if (res.success()) {
+                return true;
             }
-        } catch (Exception ignored) {
-            // Try the fallback below.
         }
-        if (target != null && Files.isDirectory(target) && openExistingFolder(target)) {
-            return true;
-        }
-        if (fallback != null && Files.isDirectory(fallback) && openExistingFolder(fallback)) {
-            return true;
+        if (fallback != null) {
+            return FileExplorerService.getDefault().openDirectory(
+                    fallback, FileExplorerService.DirectoryPolicy.EXISTING_ONLY, null, "目录").success();
         }
         return false;
     }
 
-    private static boolean openExistingFolder(Path target) {
-        try {
-            if (Desktop.isDesktopSupported()) {
-                Desktop.getDesktop().open(target.toFile());
-                return true;
-            }
-        } catch (Exception ignored) {
-            // Fall through to explorer.exe for packaged/MSIX paths.
+    public record ClipboardResult(boolean success, String detail) {
+    }
+
+    public static ClipboardResult copyTextWithResult(String text) {
+        if (text == null || text.isBlank()) {
+            return new ClipboardResult(false, "复制内容为空");
         }
         try {
-            new ProcessBuilder("explorer.exe", target.toString()).start();
-            return true;
-        } catch (Exception ignored) {
-            // Try the select form as a last fallback.
-        }
-        try {
-            new ProcessBuilder("explorer.exe", "/select,", target.toString()).start();
-            return true;
-        } catch (Exception ignored) {
-            return false;
+            Clipboard clipboard = Toolkit.getDefaultToolkit().getSystemClipboard();
+            clipboard.setContents(new StringSelection(text), null);
+            return new ClipboardResult(true, "ok");
+        } catch (HeadlessException e) {
+            Log.warn("系统剪贴板不可用（无头环境）: " + e.getMessage());
+            return new ClipboardResult(false, "当前环境不支持系统剪贴板（Headless）");
+        } catch (SecurityException e) {
+            Log.warn("系统剪贴板访问被拒绝: " + e.getMessage());
+            return new ClipboardResult(false, "无权限访问系统剪贴板");
+        } catch (IllegalStateException e) {
+            Log.warn("系统剪贴板当前被占用: " + e.getMessage());
+            return new ClipboardResult(false, "系统剪贴板当前正被其他程序占用");
+        } catch (Throwable e) {
+            Log.warn("写入系统剪贴板失败: " + e.getMessage());
+            return new ClipboardResult(false, "写入剪贴板失败: " + e.getMessage());
         }
     }
 
-    public static void copy(String text) {
-        try {
-            Toolkit.getDefaultToolkit().getSystemClipboard()
-                    .setContents(new StringSelection(text == null ? "" : text), null);
-        } catch (Exception ignored) {
-            // Ignore.
+    public static ClipboardResult copyPathToClipboard(Path path) {
+        if (path == null) {
+            return new ClipboardResult(false, "文件路径为空");
         }
+        return copyTextWithResult(path.toAbsolutePath().normalize().toString());
+    }
+
+    public static void copy(String text) {
+        copyTextWithResult(text == null ? "" : text);
     }
 
     public static void sleep(long millis) {

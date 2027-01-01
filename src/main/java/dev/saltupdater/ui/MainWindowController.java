@@ -1,9 +1,11 @@
 package dev.saltupdater.ui;
 
 import dev.saltupdater.core.Log;
+import dev.saltupdater.core.PendingRestartStore;
 import dev.saltupdater.core.UiDispatcher;
 
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -62,6 +64,10 @@ public final class MainWindowController {
 
         default void onThemeChanged(boolean darkMode, int fontScale) {
         }
+
+        default CompletableFuture<?> onRestartHostNow() {
+            return CompletableFuture.completedFuture(null);
+        }
     }
 
     private final InstalledListController installedController;
@@ -94,6 +100,7 @@ public final class MainWindowController {
     private String globalNotice = "";
     private String globalError = "";
     private boolean windowVisible = false;
+    private List<PendingRestartStore.Entry> pendingRestarts = List.of();
 
     private volatile MainWindowState currentState;
     private InstalledListController.Subscription instSub;
@@ -257,6 +264,29 @@ public final class MainWindowController {
             if (changed) currentState = next;
         }
         if (changed) publish(next);
+    }
+
+    public void setPendingRestarts(List<PendingRestartStore.Entry> entries) {
+        List<PendingRestartStore.Entry> safe = entries == null ? List.of() : List.copyOf(entries);
+        MainWindowState next;
+        boolean changed;
+        synchronized (stateLock) {
+            this.pendingRestarts = safe;
+            next = buildStateLocked();
+            changed = !next.sameVisualState(currentState);
+            if (changed) currentState = next;
+        }
+        if (changed) publish(next);
+    }
+
+    public CompletableFuture<?> triggerRestartHostNow() {
+        try {
+            CompletableFuture<?> future = actions.onRestartHostNow();
+            return future != null ? future : CompletableFuture.completedFuture(null);
+        } catch (Throwable failure) {
+            Log.warn("触发立即重启失败: " + failure.getMessage());
+            return CompletableFuture.completedFuture(null);
+        }
     }
 
     public void markSubWindowClosed(String key) {
@@ -605,7 +635,7 @@ public final class MainWindowController {
         MainWindowSnapshot snap = new MainWindowSnapshot(
                 activePage, statusText, progressDetail,
                 totalInstalledCount, updatableCount, activeDownloadCount, activeDownloadSummary,
-                batchRunning, darkMode, fontScale, openSubWindows
+                batchRunning, darkMode, fontScale, openSubWindows, pendingRestarts
         );
         return new MainWindowState(
                 navigationGeneration, snap, globalNotice, globalError,

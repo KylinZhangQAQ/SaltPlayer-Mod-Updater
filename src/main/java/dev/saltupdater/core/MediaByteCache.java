@@ -1,7 +1,9 @@
 package dev.saltupdater.core;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
@@ -54,9 +56,11 @@ public final class MediaByteCache {
     private final long failCooldownMs;
     private final int maxFailedEntries;
     private final Object lock = new Object();
+    private final Object diskLock = new Object();
     private final LinkedHashMap<String, MediaBytes> lru = new LinkedHashMap<>(32, 0.75f, true);
     private final Map<String, CompletableFuture<MediaRepository.FetchResult>> inFlight = new ConcurrentHashMap<>();
     private final LinkedHashMap<String, Long> failedAt = new LinkedHashMap<>(64, 0.75f, true);
+    private final AtomicLong generation = new AtomicLong(0L);
     private final AtomicLong totalCachedBytes = new AtomicLong();
     private final AtomicLong cacheHits = new AtomicLong();
     private final AtomicLong diskHits = new AtomicLong();
@@ -70,8 +74,9 @@ public final class MediaByteCache {
     public MediaByteCache withDiskCache(Path dir) {
         if (dir != null) {
             try {
-                Files.createDirectories(dir);
-                this.diskCacheDir = dir;
+                Path normalized = dir.toAbsolutePath().normalize();
+                Files.createDirectories(normalized);
+                this.diskCacheDir = normalized;
             } catch (Exception ex) {
                 Log.warn("无法创建媒体磁盘缓存目录: " + ex.getMessage());
             }
@@ -120,7 +125,9 @@ public final class MediaByteCache {
         }
         CompletableFuture<MediaRepository.FetchResult> future;
         boolean owner = false;
+        long requestGen;
         synchronized (lock) {
+            requestGen = generation.get();
             MediaBytes cached = lru.get(url);
             if (cached != null) {
                 cacheHits.incrementAndGet();
@@ -149,7 +156,7 @@ public final class MediaByteCache {
         }
         MediaRepository.FetchResult result = null;
         try {
-            MediaBytes fromDisk = readFromDisk(url);
+            MediaBytes fromDisk = readFromDisk(url, requestGen);
             if (fromDisk != null) {
                 diskHits.incrementAndGet();
                 result = MediaRepository.FetchResult.ok(fromDisk.bytes(), fromDisk.contentType(), 200);
@@ -159,13 +166,13 @@ public final class MediaByteCache {
                 if (result == null) {
                     result = MediaRepository.FetchResult.networkError("空响应对象", null);
                 } else if (result.isSuccess()) {
-                    writeToDisk(url, result.bytes(), result.contentType());
+                    writeToDisk(url, result.bytes(), result.contentType(), requestGen);
                 }
             }
         } catch (Throwable ex) {
             result = MediaRepository.FetchResult.networkError("媒体获取异常: " + ex.getMessage(), ex);
         }
-        completeInFlight(url, future, result);
+        completeInFlight(url, future, result, requestGen);
         return result;
     }
 
@@ -196,7 +203,9 @@ public final class MediaByteCache {
         }
         CompletableFuture<MediaRepository.FetchResult> future;
         boolean owner = false;
+        long requestGen;
         synchronized (lock) {
+            requestGen = generation.get();
             MediaBytes cached = lru.get(url);
             if (cached != null) {
                 cacheHits.incrementAndGet();
@@ -236,7 +245,7 @@ public final class MediaByteCache {
                 ioExecutor.execute(() -> {
                     MediaRepository.FetchResult result;
                     try {
-                        MediaBytes fromDisk = readFromDisk(url);
+                        MediaBytes fromDisk = readFromDisk(url, requestGen);
                         if (fromDisk != null) {
                             diskHits.incrementAndGet();
                             result = MediaRepository.FetchResult.ok(fromDisk.bytes(), fromDisk.contentType(), 200);
@@ -246,68 +255,78 @@ public final class MediaByteCache {
                             if (result == null) {
                                 result = MediaRepository.FetchResult.networkError("空响应对象", null);
                             } else if (result.isSuccess()) {
-                                writeToDisk(url, result.bytes(), result.contentType());
+                                writeToDisk(url, result.bytes(), result.contentType(), requestGen);
                             }
                         }
                     } catch (Throwable ex) {
                         result = MediaRepository.FetchResult.networkError("媒体获取异常: " + ex.getMessage(), ex);
                     }
-                    completeInFlight(url, future, result);
+                    completeInFlight(url, future, result, requestGen);
                 });
             } catch (RuntimeException rejected) {
-                completeInFlight(url, future, MediaRepository.FetchResult.networkError("线程池拒绝执行", rejected));
+                completeInFlight(url, future, MediaRepository.FetchResult.networkError("线程池拒绝执行", rejected), requestGen);
             }
         }
         return sub;
     }
 
-    private MediaBytes readFromDisk(String url) {
+    private MediaBytes readFromDisk(String url, long requestGen) {
         Path dir = diskCacheDir;
         if (dir == null || url == null || url.isBlank()) {
             return null;
         }
-        try {
-            String key = sha256Hex(url);
-            Path dataFile = dir.resolve(key + ".bin");
-            if (!Files.isRegularFile(dataFile)) {
+        synchronized (diskLock) {
+            if (requestGen != generation.get()) {
                 return null;
             }
-            long modified = Files.getLastModifiedTime(dataFile).toMillis();
-            if (System.currentTimeMillis() - modified > DEFAULT_DISK_TTL_MS) {
-                Files.deleteIfExists(dataFile);
-                Files.deleteIfExists(dir.resolve(key + ".ct"));
+            try {
+                String key = sha256Hex(url);
+                Path dataFile = dir.resolve(key + ".bin");
+                if (!Files.isRegularFile(dataFile, LinkOption.NOFOLLOW_LINKS)) {
+                    return null;
+                }
+                long modified = Files.getLastModifiedTime(dataFile).toMillis();
+                if (System.currentTimeMillis() - modified > DEFAULT_DISK_TTL_MS) {
+                    Files.deleteIfExists(dataFile);
+                    Files.deleteIfExists(dir.resolve(key + ".ct"));
+                    return null;
+                }
+                long size = Files.size(dataFile);
+                if (size <= 0L || size > MAX_DISK_ENTRY_BYTES) {
+                    return null;
+                }
+                byte[] bytes = Files.readAllBytes(dataFile);
+                Path ctFile = dir.resolve(key + ".ct");
+                String ct = Files.isRegularFile(ctFile, LinkOption.NOFOLLOW_LINKS)
+                        ? Files.readString(ctFile, StandardCharsets.UTF_8).trim()
+                        : "";
+                return new MediaBytes(bytes, ct);
+            } catch (Exception ignored) {
                 return null;
             }
-            long size = Files.size(dataFile);
-            if (size <= 0L || size > MAX_DISK_ENTRY_BYTES) {
-                return null;
-            }
-            byte[] bytes = Files.readAllBytes(dataFile);
-            Path ctFile = dir.resolve(key + ".ct");
-            String ct = Files.isRegularFile(ctFile)
-                    ? Files.readString(ctFile, StandardCharsets.UTF_8).trim()
-                    : "";
-            return new MediaBytes(bytes, ct);
-        } catch (Exception ignored) {
-            return null;
         }
     }
 
-    private void writeToDisk(String url, byte[] bytes, String contentType) {
+    private void writeToDisk(String url, byte[] bytes, String contentType, long requestGen) {
         Path dir = diskCacheDir;
         if (dir == null || url == null || bytes == null || bytes.length == 0 || bytes.length > MAX_DISK_ENTRY_BYTES) {
             return;
         }
-        try {
-            String key = sha256Hex(url);
-            Path tmp = dir.resolve(key + ".bin.tmp");
-            Path target = dir.resolve(key + ".bin");
-            Files.write(tmp, bytes);
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
-            if (contentType != null && !contentType.isBlank()) {
-                Files.writeString(dir.resolve(key + ".ct"), contentType.trim(), StandardCharsets.UTF_8);
+        synchronized (diskLock) {
+            if (requestGen != generation.get()) {
+                return;
             }
-        } catch (Exception ignored) {
+            try {
+                String key = sha256Hex(url);
+                Path tmp = dir.resolve(key + ".bin.tmp");
+                Path target = dir.resolve(key + ".bin");
+                Files.write(tmp, bytes);
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+                if (contentType != null && !contentType.isBlank()) {
+                    Files.writeString(dir.resolve(key + ".ct"), contentType.trim(), StandardCharsets.UTF_8);
+                }
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -323,14 +342,16 @@ public final class MediaByteCache {
     }
 
     private void completeInFlight(String url, CompletableFuture<MediaRepository.FetchResult> future,
-                                  MediaRepository.FetchResult result) {
+                                  MediaRepository.FetchResult result, long requestGen) {
         synchronized (lock) {
             inFlight.remove(url, future);
-            if (result.isSuccess()) {
-                failedAt.remove(url);
-                putLocked(url, new MediaBytes(result.bytes(), result.contentType()));
-            } else {
-                recordFailureLocked(url, System.currentTimeMillis());
+            if (requestGen == generation.get()) {
+                if (result.isSuccess()) {
+                    failedAt.remove(url);
+                    putLocked(url, new MediaBytes(result.bytes(), result.contentType()));
+                } else {
+                    recordFailureLocked(url, System.currentTimeMillis());
+                }
             }
         }
         future.complete(result);
@@ -413,12 +434,121 @@ public final class MediaByteCache {
         }
     }
 
+    /**
+     * Clears only the in-memory byte cache and in-flight/failure indexes.
+     * Disk cache remains intact across plugin shutdown; user-requested full
+     * clearing uses {@link #clearAllCaches(Path)}.
+     */
     public void clear() {
         synchronized (lock) {
+            generation.incrementAndGet();
             lru.clear();
             totalCachedBytes.set(0L);
             failedAt.clear();
+            inFlight.clear();
         }
+    }
+
+    /** Result details for a full image-byte cache clear. */
+    public record ClearReport(
+            boolean success,
+            boolean diskConfigured,
+            int memoryEntriesCleared,
+            int deletedFiles,
+            int failedFiles,
+            int skippedEntries,
+            String detail) {
+    }
+
+    /**
+     * Clears L1 memory, failure cooldown, in-flight request index and all
+     * regular files in the plugin-owned {@code media-cache} directory.
+     *
+     * @param trustedDataRoot optional plugin data directory. When supplied, the
+     *                        cache directory must resolve exactly to
+     *                        {@code <trustedDataRoot>/media-cache}.
+     */
+    public ClearReport clearAllCaches(Path trustedDataRoot) {
+        int memoryEntries;
+        synchronized (lock) {
+            generation.incrementAndGet();
+            memoryEntries = lru.size();
+            lru.clear();
+            totalCachedBytes.set(0L);
+            failedAt.clear();
+            inFlight.clear();
+        }
+
+        Path dir = diskCacheDir;
+        if (dir == null) {
+            return new ClearReport(true, false, memoryEntries, 0, 0, 0, "未配置磁盘图片缓存，已清空内存缓存");
+        }
+
+        int deleted = 0;
+        int failed = 0;
+        int skipped = 0;
+        StringBuilder detail = new StringBuilder();
+        synchronized (diskLock) {
+            Path normalized = dir.toAbsolutePath().normalize();
+            if (!"media-cache".equals(normalized.getFileName() == null ? "" : normalized.getFileName().toString())) {
+                return new ClearReport(false, true, memoryEntries, 0, 1, 0,
+                        "磁盘缓存目录不安全（非 media-cache）: " + normalized);
+            }
+            if (trustedDataRoot != null) {
+                Path trusted = trustedDataRoot.toAbsolutePath().normalize();
+                Path expected = trusted.resolve("media-cache").normalize();
+                if (!normalized.equals(expected)) {
+                    return new ClearReport(false, true, memoryEntries, 0, 1, 0,
+                            "磁盘缓存目录越界（期望 " + expected + "，实际 " + normalized + "）");
+                }
+            }
+            if (Files.isSymbolicLink(normalized)) {
+                return new ClearReport(false, true, memoryEntries, 0, 1, 0,
+                        "磁盘缓存目录是符号链接，已拒绝清理: " + normalized);
+            }
+            if (!Files.exists(normalized, LinkOption.NOFOLLOW_LINKS)) {
+                return new ClearReport(true, true, memoryEntries, 0, 0, 0, "磁盘缓存目录不存在，无需删除");
+            }
+            if (!Files.isDirectory(normalized, LinkOption.NOFOLLOW_LINKS)) {
+                return new ClearReport(false, true, memoryEntries, 0, 1, 0,
+                        "磁盘缓存路径不是目录: " + normalized);
+            }
+            try (DirectoryStream<Path> entries = Files.newDirectoryStream(normalized)) {
+                for (Path entry : entries) {
+                    if (Files.isSymbolicLink(entry) || !Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) {
+                        skipped++;
+                        if (detail.length() > 0) detail.append("; ");
+                        detail.append("跳过非普通文件: ").append(entry.getFileName());
+                        continue;
+                    }
+                    try {
+                        if (Files.deleteIfExists(entry)) {
+                            deleted++;
+                        }
+                    } catch (Exception ex) {
+                        failed++;
+                        if (detail.length() > 0) detail.append("; ");
+                        detail.append("删除失败: ").append(entry.getFileName())
+                                .append(" (").append(ex.getClass().getSimpleName()).append(")");
+                    }
+                }
+            } catch (Exception ex) {
+                failed++;
+                if (detail.length() > 0) detail.append("; ");
+                detail.append("读取缓存目录失败: ").append(ex.getClass().getSimpleName());
+            }
+        }
+        boolean success = failed == 0 && skipped == 0;
+        String message = success
+                ? "已清空内存缓存并删除 " + deleted + " 个磁盘缓存文件"
+                : "部分缓存未完成清理（删除 " + deleted + "，失败 " + failed + "，跳过 " + skipped + "）"
+                + (detail.length() > 0 ? ": " + detail : "");
+        return new ClearReport(success, true, memoryEntries, deleted, failed, skipped, message);
+    }
+
+    /** Convenience overload using the configured cache directory itself. */
+    public ClearReport clearAllCaches() {
+        return clearAllCaches(null);
     }
 
     public int failedEntryCount() {

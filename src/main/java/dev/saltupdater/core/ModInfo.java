@@ -15,10 +15,18 @@ public final class ModInfo {
     public final Path packageFile;
     public final boolean enabled;
     public final boolean packageOnly;
+    public final boolean hasConfig;
 
     public ModInfo(String id, String name, String version, String provider, String description,
                    String openSourceUrl, String dirName, Path installDir, Path packageFile,
                    boolean enabled, boolean packageOnly) {
+        this(id, name, version, provider, description, openSourceUrl, dirName, installDir,
+                packageFile, enabled, packageOnly, false);
+    }
+
+    public ModInfo(String id, String name, String version, String provider, String description,
+                   String openSourceUrl, String dirName, Path installDir, Path packageFile,
+                   boolean enabled, boolean packageOnly, boolean hasConfig) {
         this.id = id;
         this.name = name;
         this.version = version;
@@ -30,6 +38,7 @@ public final class ModInfo {
         this.packageFile = packageFile;
         this.enabled = enabled;
         this.packageOnly = packageOnly;
+        this.hasConfig = hasConfig;
     }
 
     public String displayName() {

@@ -82,6 +82,7 @@ object ComposeMediaLoader {
     private val lock = Any()
     private val decodedLru = LinkedHashMap<String, DecodedEntry>(32, 0.75f, true)
     private val inFlightDecodes = ConcurrentHashMap<String, CompletableFuture<DecodeOutcome>>()
+    private val generation = AtomicLong(0L)
     private val decodedBytesTotal = AtomicLong(0L)
     private val decodeHits = AtomicLong(0L)
     private val decodeMisses = AtomicLong(0L)
@@ -108,10 +109,15 @@ object ComposeMediaLoader {
         }
     }
 
-    fun clearDecodedCache() {
+    @JvmStatic
+    fun clearDecodedCache(): Int {
         synchronized(lock) {
+            val removed = decodedLru.size
+            generation.incrementAndGet()
             decodedLru.clear()
             decodedBytesTotal.set(0L)
+            inFlightDecodes.clear()
+            return removed
         }
     }
 
@@ -145,7 +151,9 @@ object ComposeMediaLoader {
 
         val future: CompletableFuture<DecodeOutcome>
         val owner: Boolean
+        val requestGeneration = AtomicLong(0L)
         synchronized(lock) {
+            requestGeneration.set(generation.get())
             val entry = decodedLru[url]
             if (entry != null) {
                 decodeHits.incrementAndGet()
@@ -212,7 +220,7 @@ object ComposeMediaLoader {
 
                     // Atomically publish to L2 LRU and remove in-flight entry BEFORE completing future
                     synchronized(lock) {
-                        if (outcome.bitmap != null) {
+                        if (outcome.bitmap != null && requestGeneration.get() == generation.get()) {
                             putDecodedLocked(url, outcome.bitmap)
                         }
                         inFlightDecodes.remove(url, future)
@@ -418,6 +426,7 @@ fun SaltAsyncImage(
                 modifier = modifier
                     .clip(RoundedCornerShape(6.dp))
                     .background(colors.surfaceAlt)
+                    .then(clickMod)
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 contentAlignment = Alignment.CenterStart
             ) {

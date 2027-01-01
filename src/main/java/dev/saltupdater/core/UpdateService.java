@@ -78,12 +78,15 @@ public final class UpdateService implements AutoCloseable {
     private final AppPaths paths;
     private final Settings settings;
     private final RepoStore repos;
+    private final GitHubTokenStateManager tokenStateManager;
     private final GitHubClient github;
     private final Downloader downloader;
     private final PackageValidator validator = new PackageValidator();
     private final InstallService installer;
     private final BackupStore backups;
     private final IgnoreStore ignoreStore;
+    private final PendingRestartStore pendingRestartStore;
+    private final PendingImportStore pendingImportStore;
     public static final int MAX_CONCURRENT_DOWNLOADS = Settings.DEFAULT_MAX_CONCURRENT_DOWNLOADS;
 
     /**
@@ -226,11 +229,14 @@ public final class UpdateService implements AutoCloseable {
         this.paths = paths;
         this.settings = settings;
         this.repos = repos;
-        this.github = new GitHubClient(settings);
-        this.downloader = new Downloader(settings);
+        this.tokenStateManager = new GitHubTokenStateManager(settings);
+        this.github = new GitHubClient(settings, tokenStateManager);
+        this.downloader = new Downloader(settings, tokenStateManager);
         this.installer = new InstallService(paths, settings);
         this.backups = new BackupStore(paths);
         this.ignoreStore = IgnoreStore.load(paths.ignoreFile);
+        this.pendingRestartStore = PendingRestartStore.load(paths.pendingRestartFile);
+        this.pendingImportStore = PendingImportStore.load(paths.pendingImportsFile, paths.importsDir);
         this.scanner = new ModScanner(paths);
         this.pool = Executors.newScheduledThreadPool(4, runnable -> {
             Thread thread = new Thread(runnable, "spw-mod-updater");
@@ -277,6 +283,10 @@ public final class UpdateService implements AutoCloseable {
         return settings;
     }
 
+    public GitHubTokenStateManager tokenStateManager() {
+        return tokenStateManager;
+    }
+
     public RepoStore repos() {
         return repos;
     }
@@ -289,48 +299,409 @@ public final class UpdateService implements AutoCloseable {
         return installer.backupStats();
     }
 
+    /** One read-only catalog snapshot shared by the restore window and settings statistics. */
+    public BackupStore.ScanResult backupScan() {
+        return backups.scan();
+    }
+
     public int clearBackups() {
         return installer.clearBackups();
     }
 
+    public List<PendingRestartStore.Entry> pendingRestarts() {
+        return pendingRestartStore.entries();
+    }
+
+    public int pendingRestartCount() {
+        return pendingRestartStore.count();
+    }
+
+    public PendingRestartStore pendingRestartStore() {
+        return pendingRestartStore;
+    }
+
+    public PendingImportStore pendingImportStore() {
+        return pendingImportStore;
+    }
+
+    public boolean confirmNativeImportCompleted(String pluginId) {
+        boolean removed = pendingImportStore.confirmImportedAndCleanup(pluginId);
+        refresh();
+        return removed;
+    }
+
+    public record PreparedNativeImport(
+            String pluginId,
+            String name,
+            String version,
+            String sha256,
+            long sizeBytes,
+            Path logicalFile,
+            Path physicalFile,
+            boolean reusedExisting,
+            boolean alreadyInstalledLocally,
+            String repoUrl) {
+
+        public PreparedNativeImport(
+                String pluginId,
+                String name,
+                String version,
+                String sha256,
+                long sizeBytes,
+                Path logicalFile,
+                Path physicalFile,
+                boolean reusedExisting,
+                boolean alreadyInstalledLocally) {
+            this(pluginId, name, version, sha256, sizeBytes, logicalFile, physicalFile,
+                    reusedExisting, alreadyInstalledLocally, "");
+        }
+
+        public PreparedNativeImport withRepoUrl(String url) {
+            return new PreparedNativeImport(pluginId, name, version, sha256, sizeBytes,
+                    logicalFile, physicalFile, reusedExisting, alreadyInstalledLocally,
+                    url == null ? "" : url.trim());
+        }
+    }
+
+    /**
+     * Validates a downloaded {@code .spmod} package and stages it atomically into
+     * {@code paths.importsDir} for Salt Player's native local import dialog.
+     *
+     * <p>Strictly mutually exclusive with {@link InstallService#installNew}: never writes
+     * to {@code pluginsRoot} and never adds an entry to {@link PendingRestartStore}.</p>
+     */
+    public PreparedNativeImport prepareNativeImportPackage(Path downloadedPackage, ReleaseInfo release) throws UpdateError {
+        if (downloadedPackage == null || !Files.isRegularFile(downloadedPackage)) {
+            throw UpdateError.of("IMPORT-MISSING", "下载的安装包不存在，无法准备原生导入", "请重新下载后再试。");
+        }
+        PackageValidator.PackageInfo info = validator.inspectNew(downloadedPackage, release);
+        if (info.id() == null || info.id().isBlank() || info.version() == null || info.version().isBlank()) {
+            throw UpdateError.of("IMPORT-MANIFEST", "安装包清单缺少有效的 Plugin-Id 或 Plugin-Version", "请联系作者检查安装包清单。");
+        }
+        long sizeBytes;
+        String sha256;
+        try {
+            sizeBytes = Files.size(downloadedPackage);
+            if (sizeBytes < 128L) {
+                throw UpdateError.of("IMPORT-EMPTY", "安装包文件过小或不完整（" + sizeBytes + " 字节）", "请重新下载后再试。");
+            }
+            sha256 = computeSha256Hex(downloadedPackage);
+            Files.createDirectories(paths.importsDir);
+        } catch (UpdateError err) {
+            throw err;
+        } catch (IOException io) {
+            throw UpdateError.of("IMPORT-IO", "准备原生导入目录或读取安装包失败: " + io.getMessage(),
+                    "检查磁盘空间或数据目录权限。", io);
+        }
+
+        String safeBase = (info.id() + "-" + info.version()).replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_");
+        Path primaryTarget = paths.importsDir.resolve(safeBase + ".spmod");
+        Path finalLogical = primaryTarget;
+        boolean reusedExisting = false;
+
+        try {
+            if (Files.isRegularFile(primaryTarget)) {
+                String existingSha = "";
+                try {
+                    existingSha = computeSha256Hex(primaryTarget);
+                } catch (IOException ignored) {
+                    // Existing file may be locked by an ongoing import; allocate a unique filename instead.
+                }
+                if (sha256.equalsIgnoreCase(existingSha)) {
+                    reusedExisting = true;
+                } else {
+                    String shortSha = sha256.length() >= 8 ? sha256.substring(0, 8) : Long.toString(System.currentTimeMillis());
+                    Path alt = paths.importsDir.resolve(safeBase + "-" + shortSha + ".spmod");
+                    if (Files.isRegularFile(alt)) {
+                        String altSha = "";
+                        try {
+                            altSha = computeSha256Hex(alt);
+                        } catch (IOException ignored) {
+                        }
+                        if (sha256.equalsIgnoreCase(altSha)) {
+                            finalLogical = alt;
+                            reusedExisting = true;
+                        } else {
+                            finalLogical = paths.importsDir.resolve(safeBase + "-" + System.currentTimeMillis() + ".spmod");
+                        }
+                    } else {
+                        finalLogical = alt;
+                    }
+                }
+            }
+
+            if (!reusedExisting) {
+                Path temp = paths.importsDir.resolve(".importing-" + java.util.UUID.randomUUID() + ".tmp");
+                try {
+                    Files.copy(downloadedPackage, temp, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    try {
+                        Files.move(temp, finalLogical, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                    } catch (IOException atomicFallback) {
+                        Files.move(temp, finalLogical, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } finally {
+                    try {
+                        Files.deleteIfExists(temp);
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        } catch (IOException io) {
+            throw UpdateError.of("IMPORT-STAGE-FAILED", "写入原生导入暂存文件失败: " + io.getMessage(),
+                    "检查磁盘空间或文件权限后重试。", io);
+        }
+
+        Path finalPhysical = paths.physicalImportsDir.resolve(finalLogical.getFileName());
+        boolean alreadyInstalled = rows.stream().anyMatch(r -> r.mod != null && info.id().equals(r.mod.id));
+        pendingImportStore.record(new PendingImportStore.Entry(
+                info.id(),
+                info.name(),
+                info.version(),
+                sha256,
+                finalLogical.toAbsolutePath().normalize().toString(),
+                finalPhysical.toAbsolutePath().normalize().toString(),
+                System.currentTimeMillis()
+        ));
+        Log.info("[NativeImport] 已准备原生导入文件: id=" + info.id() + " ver=" + info.version()
+                + " size=" + sizeBytes + " sha256=" + sha256.substring(0, Math.min(12, sha256.length()))
+                + " reused=" + reusedExisting + " physical=" + finalPhysical);
+        return new PreparedNativeImport(
+                info.id(),
+                info.name(),
+                info.version(),
+                sha256,
+                sizeBytes,
+                finalLogical.toAbsolutePath().normalize(),
+                finalPhysical.toAbsolutePath().normalize(),
+                reusedExisting,
+                alreadyInstalled
+        );
+    }
+
+    private static String computeSha256Hex(Path file) throws IOException {
+        try {
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[16 * 1024];
+            try (java.io.InputStream in = Files.newInputStream(file)) {
+                int read;
+                while ((read = in.read(buf)) > 0) {
+                    digest.update(buf, 0, read);
+                }
+            }
+            byte[] hash = digest.digest();
+            StringBuilder sb = new StringBuilder(hash.length * 2);
+            for (byte b : hash) {
+                sb.append(String.format(Locale.ROOT, "%02X", b));
+            }
+            return sb.toString();
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IOException("SHA-256 unavailable", impossible);
+        }
+    }
+
+    /**
+     * Downloads and validates a market plugin into {@code physicalImportsDir} for Salt Player's
+     * native local import flow (mutually exclusive with {@link #installFromRepo}).
+     */
+    public CompletableFuture<PreparedNativeImport> downloadForNativeImport(GitHubRepoItem item,
+                                                                           ReleaseInfo selectedRelease,
+                                                                           Listener listener) {
+        if (closed || item == null) {
+            return CompletableFuture.failedFuture(UpdateError.of("MARKET-CLOSED", "更新服务已关闭", ""));
+        }
+        CompletableFuture<PreparedNativeImport> created = new CompletableFuture<>();
+        try {
+            downloadPool.execute(() -> {
+                ModRow progressRow = null;
+                Downloader.CancelToken marketToken = null;
+                ModRow activeProgressRowRef = null;
+                try {
+                    ModInfo probe = new ModInfo("market." + item.name(), item.name(), "0.0.0",
+                            item.owner(), "", item.htmlUrl(), item.name() + "-market", null, null, true, false);
+                    progressRow = new ModRow(probe);
+                    progressRow.lastActivity = ModRow.ActivitySource.DOWNLOAD;
+                    progressRow.status = ModRow.Status.DOWNLOADING;
+                    progressRow.message = "准备下载…";
+                    listener.onProgress(progressRow, new Downloader.Progress(0, 0, 0, 0));
+                    listener.onStatus("正在读取 " + item.fullName() + " 的 Release…");
+                    ReleaseInfo release = selectedRelease != null
+                            ? selectedRelease : github.latestRelease(probe, item.repo());
+                    AssetInfo asset = github.selectAsset(release, probe);
+                    ModInfo progressInfo = new ModInfo("market." + item.name(), item.name(),
+                            release.displayVersion(), item.owner(), "", item.htmlUrl(),
+                            item.name() + "-market", null, null, true, false);
+                    progressRow = new ModRow(progressInfo);
+                    progressRow.lastActivity = ModRow.ActivitySource.DOWNLOAD;
+                    progressRow.status = ModRow.Status.DOWNLOADING;
+                    progressRow.message = "准备下载…";
+                    listener.onProgress(progressRow, new Downloader.Progress(0, 0, 0, 0));
+                    String extension = asset.name().toLowerCase(Locale.ROOT).endsWith(".zip")
+                            ? ".zip" : ".spmod";
+                    Path target = paths.downloadsDir.resolve(
+                            ("market-" + item.owner() + "-" + item.name() + "-" + release.displayVersion() + extension)
+                                    .replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_"));
+                    listener.onStatus("正在下载 " + item.fullName() + " " + release.displayVersion() + "…");
+                    final ModRow activeProgressRow = progressRow;
+                    activeProgressRowRef = activeProgressRow;
+                    marketToken = new Downloader.CancelToken();
+                    directCancels.put(activeProgressRow, marketToken);
+                    cancels.put(activeProgressRow.mod.id, marketToken);
+                    Path downloaded = target;
+                    boolean needNetworkDownload = true;
+                    if (Files.isRegularFile(target)) {
+                        try {
+                            validator.inspectNew(target, release);
+                            listener.onStatus("复用已下载安装包 " + target.getFileName());
+                            needNetworkDownload = false;
+                        } catch (UpdateError invalid) {
+                            Log.warn("原生导入已有下载包无效，重新下载: " + invalid.copyText());
+                        }
+                    }
+                    if (needNetworkDownload) {
+                        if (downloadGate.inUse() >= downloadGate.limit()) {
+                            activeProgressRow.message = "排队等待下载…";
+                            listener.onRowChanged(activeProgressRow);
+                            listener.onStatus("排队等待下载 " + item.fullName() + "…");
+                        }
+                        boolean marketSlot = downloadGate.acquire(marketToken);
+                        if (!marketSlot) {
+                            throw UpdateError.of("DL-CANCELLED", "下载已取消", "");
+                        }
+                        try {
+                            downloaded = downloader.download(asset, target, progress -> {
+                                activeProgressRow.mutate(r -> {
+                                    r.percent = progress.percent();
+                                    r.done = progress.done();
+                                    r.total = progress.total();
+                                    r.bytesPerSecond = progress.bytesPerSecond();
+                                    r.message = "正在下载 " + progress.humanBytes() + " / " + progress.humanTotal();
+                                });
+                                listener.onProgress(activeProgressRow, progress);
+                                if (progress.percent() >= 0) {
+                                    listener.onStatus("下载中 " + progress.percent() + "% · " + progress.humanSpeed());
+                                } else {
+                                    listener.onStatus("下载中 · " + progress.humanBytes());
+                                }
+                            }, marketToken);
+                        } finally {
+                            downloadGate.release();
+                        }
+                    }
+                    directCancels.remove(activeProgressRow, marketToken);
+                    cancels.remove(activeProgressRow.mod.id, marketToken);
+                    progressRow.mutate(r -> {
+                        r.status = ModRow.Status.DOWNLOADED;
+                        r.bytesPerSecond = 0;
+                        r.message = "正在校验并准备原生导入文件…";
+                    });
+                    listener.onRowChanged(progressRow);
+                    PreparedNativeImport prepared = prepareNativeImportPackage(downloaded, release);
+                    try {
+                        Files.deleteIfExists(downloaded);
+                    } catch (IOException ignored) {
+                    }
+                    String htmlUrl = item.htmlUrl();
+                    if (htmlUrl == null || htmlUrl.isBlank()) {
+                        htmlUrl = "https://github.com/" + item.fullName();
+                    }
+                    repos.put(prepared.pluginId(), htmlUrl);
+                    prepared = prepared.withRepoUrl(htmlUrl);
+                    progressRow.mutate(r -> {
+                        r.status = ModRow.Status.INSTALLING;
+                        r.bytesPerSecond = 0;
+                        r.message = "下载完成，正在执行自动热导入…";
+                    });
+                    listener.onRowChanged(progressRow);
+                    created.complete(prepared);
+                } catch (UpdateError error) {
+                    if (progressRow != null) {
+                        progressRow.lastActivity = ModRow.ActivitySource.DOWNLOAD;
+                        progressRow.status = "DL-CANCELLED".equals(error.code())
+                                ? ModRow.Status.CANCELLED : ModRow.Status.ERROR;
+                        progressRow.bytesPerSecond = 0;
+                        progressRow.error = error;
+                        listener.onRowChanged(progressRow);
+                    }
+                    created.completeExceptionally(error);
+                } catch (Throwable failure) {
+                    if (failure instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
+                    UpdateError wrapped = UpdateError.of("IMPORT-DOWNLOAD",
+                            "准备原生导入失败: " + failure.getMessage(), "查看日志并重试。", failure);
+                    if (progressRow != null) {
+                        progressRow.lastActivity = ModRow.ActivitySource.DOWNLOAD;
+                        progressRow.status = ModRow.Status.ERROR;
+                        progressRow.bytesPerSecond = 0;
+                        progressRow.error = wrapped;
+                        listener.onRowChanged(progressRow);
+                    }
+                    created.completeExceptionally(wrapped);
+                } finally {
+                    if (activeProgressRowRef != null && marketToken != null) {
+                        directCancels.remove(activeProgressRowRef, marketToken);
+                    }
+                    if (activeProgressRowRef != null && marketToken != null) {
+                        cancels.remove(activeProgressRowRef.mod.id, marketToken);
+                    }
+                }
+            });
+        } catch (Throwable rejected) {
+            created.completeExceptionally(UpdateError.of("IMPORT-REJECTED",
+                    "下载任务提交失败: " + rejected.getMessage(), "请稍后重试。", rejected));
+        }
+        return created;
+    }
+
+    public List<PendingRestartStore.ReconciledEntry> reconcilePendingRestartsOnStartup() {
+        return pendingRestartStore.reconcileOnStartup(
+                ProcessHandle.current().pid(),
+                PendingRestartStore.currentHostStartTimeMs(),
+                scanner.scan());
+    }
+
+    private final Object refreshLock = new Object();
+
     public void refresh() {
-        List<ModInfo> scanned = scanner.scan();
-        Map<String, ModRow> previous = new LinkedHashMap<>();
-        for (ModRow row : rows) {
-            previous.put(row.mod.id, row);
-        }
-        List<ModRow> next = new ArrayList<>();
-        for (ModInfo info : scanned) {
-            ModRow old = previous.get(info.id);
-            ModRow row;
-            if (old != null && old.mod.version.equals(info.version)) {
-                row = old;
-            } else {
-                row = new ModRow(info);
-                if (old != null) {
-                    row.repoUrl = old.repoUrl;
-                    row.repo = old.repo;
-                    row.release = old.release;
-                    row.status = old.status;
-                    row.message = old.message;
-                    row.checkedAt = old.checkedAt;
-                }
+        synchronized (refreshLock) {
+            List<ModInfo> scanned = scanner.scan();
+            Map<String, ModRow> previous = new LinkedHashMap<>();
+            for (ModRow row : rows) {
+                previous.put(row.mod.id, row);
             }
-            if (row.repoUrl == null || row.repoUrl.isBlank()) {
-                String raw = repos.override(info.id);
-                if (raw == null || raw.isBlank()) {
-                    raw = info.repoCandidate();
+            List<ModRow> next = new ArrayList<>();
+            for (ModInfo info : scanned) {
+                ModRow old = previous.get(info.id);
+                ModRow row;
+                if (old != null && old.mod.version.equals(info.version) && old.mod.enabled == info.enabled) {
+                    row = old;
+                } else {
+                    row = new ModRow(info);
+                    if (old != null) {
+                        row.repoUrl = old.repoUrl;
+                        row.repo = old.repo;
+                        row.release = old.release;
+                        row.status = old.status;
+                        row.message = old.message;
+                        row.checkedAt = old.checkedAt;
+                    }
                 }
-                RepoStore.GitHubRepo repo = RepoStore.normalize(raw);
-                if (repo != null) {
-                    row.repo = repo;
-                    row.repoUrl = repo.htmlUrl();
+                if (row.repoUrl == null || row.repoUrl.isBlank()) {
+                    String raw = repos.override(info.id);
+                    if (raw == null || raw.isBlank()) {
+                        raw = info.repoCandidate();
+                    }
+                    RepoStore.GitHubRepo repo = RepoStore.normalize(raw);
+                    if (repo != null) {
+                        row.repo = repo;
+                        row.repoUrl = repo.htmlUrl();
+                    }
                 }
+                next.add(row);
             }
-            next.add(row);
+            rows.clear();
+            rows.addAll(next);
         }
-        rows.clear();
-        rows.addAll(next);
     }
 
     public CompletableFuture<Void> checkOne(ModRow row, Listener listener) {
@@ -866,6 +1237,25 @@ public final class UpdateService implements AutoCloseable {
                             timeoutErr.userMessage(), timeoutErr, null, "");
                 }
                 activeInstalls.put(row.mod.id, installToken);
+                // Guard backups are re-verified immediately before restore (metadata identity,
+                // path containment, SUCCEEDED state, non-empty package, declared size and SHA-256).
+                if (backups.isGuardEntry(entry)) {
+                    String guardFailure = backups.verifyGuardBackupForRestore(entry);
+                    if (!guardFailure.isBlank()) {
+                        UpdateError verifyErr = UpdateError.of(
+                                "GUARD-BACKUP-INVALID",
+                                "热更新守护备份校验失败: " + guardFailure,
+                                "备份文件或元数据可能已变化，请刷新备份列表后重试。");
+                        row.mutate(r -> {
+                            r.status = ModRow.Status.ERROR;
+                            r.error = verifyErr;
+                            r.message = verifyErr.userMessage();
+                        });
+                        notifyRow(listener, row);
+                        return new InstallService.InstallOutcome(InstallService.Status.FAILED,
+                                verifyErr.userMessage(), verifyErr, null, "");
+                    }
+                }
                 row.status = ModRow.Status.INSTALLING;
                 row.message = "正在恢复 " + entry.oldVersion() + "…";
                 notifyRow(listener, row);
@@ -876,7 +1266,10 @@ public final class UpdateService implements AutoCloseable {
                         row.status = ModRow.Status.INSTALLED;
                         row.message = outcome.message();
                         row.installedVersion = entry.oldVersion();
-                        Host.toast(row.mod.displayName() + " 已恢复到 " + entry.oldVersion(),
+                        pendingRestartStore.recordDirect(
+                                row.mod.id, row.mod.displayName(), row.mod.version, entry.oldVersion(),
+                                PendingRestartStore.OperationType.UPDATE);
+                        Host.toast(row.mod.displayName() + " 已恢复到 " + entry.oldVersion() + "，重启 Salt Player 后生效",
                                 Host.ToastType.SUCCESS);
                     }
                     case DEFERRED -> {
@@ -1372,7 +1765,9 @@ public final class UpdateService implements AutoCloseable {
                     activeInstalls.put(info.id(), installToken);
                     outcome = existing == null
                             ? installer.installNew(info, downloaded, release, true)
-                            : installer.install(existing.mod, downloaded, release, true);
+                            : (paths.isSelf(existing.mod.id)
+                                    ? installer.deferForSelf(existing.mod, downloaded, release, null)
+                                    : installer.install(existing.mod, downloaded, release, true));
                 } finally {
                     activeInstalls.remove(info.id(), installToken);
                     if (lockAcquired) {
@@ -1400,10 +1795,18 @@ public final class UpdateService implements AutoCloseable {
                         r.message = outcome.message();
                     });
                 } else {
+                    pendingRestartStore.recordDirect(
+                            info.id(),
+                            info.name(),
+                            existing == null ? "" : existing.mod.version,
+                            info.version(),
+                            existing == null
+                                    ? PendingRestartStore.OperationType.INSTALL
+                                    : PendingRestartStore.OperationType.UPDATE);
                     progressRow.mutate(r -> {
                         r.status = ModRow.Status.INSTALLED;
                         r.bytesPerSecond = 0;
-                        r.message = "已安装";
+                        r.message = "已安装，等待重启生效";
                     });
                 }
                 if (outcome.status() == InstallService.Status.DIRECT) {
@@ -1623,10 +2026,13 @@ public final class UpdateService implements AutoCloseable {
                             r.message = outcome.message();
                         });
                     } else {
+                        pendingRestartStore.recordDirect(
+                                info.id(), info.name(), row.mod.version, info.version(),
+                                PendingRestartStore.OperationType.UPDATE);
                         progressRow.mutate(r -> {
                             r.status = ModRow.Status.INSTALLED;
                             r.bytesPerSecond = 0;
-                            r.message = "已安装 " + info.version();
+                            r.message = "已安装 " + info.version() + "，等待重启生效";
                         });
                     }
                     if (outcome.status() == InstallService.Status.DIRECT) {
@@ -1691,6 +2097,11 @@ public final class UpdateService implements AutoCloseable {
             try {
                 PackageValidator.PackageInfo info = validator.inspectNew(packageFile, null);
                 InstallService.InstallOutcome outcome = installer.installNew(info, packageFile, null, true);
+                if (outcome.status() == InstallService.Status.DIRECT) {
+                    pendingRestartStore.recordDirect(
+                            info.id(), info.name(), "", info.version(),
+                            PendingRestartStore.OperationType.INSTALL);
+                }
                 if (outcome.ok()) {
                     try {
                         Files.deleteIfExists(packageFile);
@@ -1785,6 +2196,9 @@ public final class UpdateService implements AutoCloseable {
                 case DIRECT -> {
                     Path installedPackage = row.downloaded;
                     String newVer = row.release == null ? "" : row.release.displayVersion();
+                    pendingRestartStore.recordDirect(
+                            row.mod.id, row.mod.displayName(), row.mod.version, newVer,
+                            PendingRestartStore.OperationType.UPDATE);
                     row.mutate(r -> {
                         r.status = ModRow.Status.INSTALLED;
                         r.message = outcome.message();
@@ -1803,7 +2217,7 @@ public final class UpdateService implements AutoCloseable {
                     if (sm != null) {
                         sm.transition(UpdateTaskStateMachine.Stage.COMPLETED, "INSTALL_COMPLETED", "direct->" + newVer);
                     }
-                    Host.toast(row.mod.displayName() + " 已更新到 " + row.installedVersion,
+                    Host.toast(row.mod.displayName() + " 已更新到 " + row.installedVersion + "，重启 Salt Player 后生效",
                             Host.ToastType.SUCCESS);
                 }
                 case DEFERRED -> {
@@ -1948,6 +2362,9 @@ public final class UpdateService implements AutoCloseable {
 
     public void settingsChanged() {
         ProxySupport.clearCache();
+        if (tokenStateManager != null && settings != null) {
+            tokenStateManager.onTokenUpdated(settings.githubToken, null);
+        }
         synchronized (this) {
             if (dailyTask != null) {
                 dailyTask.cancel(false);
@@ -1960,6 +2377,12 @@ public final class UpdateService implements AutoCloseable {
     }
 
     public void notifyPendingResults() {
+        pendingImportStore.cleanupExpired(PendingImportStore.DEFAULT_MAX_AGE_MS, System.currentTimeMillis());
+        List<PendingRestartStore.ReconciledEntry> reconciled = reconcilePendingRestartsOnStartup();
+        String notice = PendingRestartStore.formatReconcileNotice(reconciled);
+        if (!notice.isBlank()) {
+            Host.toast(notice, Host.ToastType.SUCCESS);
+        }
         List<InstallService.InstallResult> results = installer.collectResults();
         if (results.isEmpty()) {
             return;

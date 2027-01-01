@@ -77,6 +77,11 @@ fun looksLikeBadgeUrl(url: String?): Boolean {
         || (lower.contains("github.com/") && lower.contains("/actions/workflows/") && lower.contains("badge"))
 }
 
+fun markdownImageLinkAlt(rawHref: String): String {
+    val clean = rawHref.trim().substringBefore('#').substringBefore('?').trimEnd('/')
+    return clean.substringAfterLast('/').ifBlank { "图片" }
+}
+
 fun groupMarkdownBlocksForRender(
     blocks: List<MarkdownDocument.Block>,
     repoHtmlUrl: String
@@ -117,8 +122,7 @@ fun BadgeRowView(
     badges: List<MarkdownDocument.ImageBlock>,
     repoHtmlUrl: String,
     mediaByteCache: MediaByteCache,
-    onLinkClick: (String) -> Unit,
-    onImageClick: ((String, String) -> Unit)? = null,
+    onImageClick: (String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     FlowRow(
@@ -130,17 +134,10 @@ fun BadgeRowView(
             val resolvedSrc = remember(badge.src(), repoHtmlUrl) {
                 MarkdownDocument.resolveImage(badge.src(), repoHtmlUrl)
             }
-            val linkHref = badge.linkHref().orEmpty()
-            val clickAction: (() -> Unit)? = when {
-                linkHref.isNotBlank() -> { { onLinkClick(linkHref) } }
-                resolvedSrc.isNotBlank() -> {
-                    {
-                        if (onImageClick != null) onImageClick(resolvedSrc, badge.alt() ?: "")
-                        else if (MarkdownDocument.isSafeExternalUri(resolvedSrc)) DesktopUtil.open(resolvedSrc)
-                    }
-                }
-                else -> null
-            }
+            val clickAction: (() -> Unit)? =
+                if (MarkdownDocument.clickKindForRenderedImage(resolvedSrc) == MarkdownDocument.ClickKind.IMAGE) {
+                    { onImageClick(resolvedSrc, badge.alt() ?: "") }
+                } else null
             SaltAsyncImage(
                 url = resolvedSrc,
                 alt = badge.alt() ?: "",
@@ -163,7 +160,7 @@ fun MarkdownBlockItem(
     repoHtmlUrl: String,
     mediaByteCache: MediaByteCache,
     onLinkClick: (String) -> Unit,
-    onImageClick: ((String, String) -> Unit)? = null,
+    onImageClick: (String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     when (block) {
@@ -173,7 +170,7 @@ fun MarkdownBlockItem(
         is MarkdownDocument.BlockQuote -> BlockQuoteView(block, repoHtmlUrl, mediaByteCache, onLinkClick, onImageClick, modifier)
         is MarkdownDocument.ListBlock -> ListBlockView(block, onLinkClick, modifier)
         is MarkdownDocument.TableBlock -> TableBlockView(block, onLinkClick, modifier)
-        is MarkdownDocument.ImageBlock -> ImageBlockView(block, repoHtmlUrl, mediaByteCache, onLinkClick, onImageClick, modifier)
+        is MarkdownDocument.ImageBlock -> ImageBlockView(block, repoHtmlUrl, mediaByteCache, onImageClick, modifier)
         is MarkdownDocument.ThematicBreak -> ThematicBreakView(modifier)
     }
 }
@@ -222,7 +219,7 @@ private fun ParagraphBlockView(
     repoHtmlUrl: String,
     mediaByteCache: MediaByteCache,
     onLinkClick: (String) -> Unit,
-    onImageClick: ((String, String) -> Unit)?,
+    onImageClick: (String, String) -> Unit,
     modifier: Modifier
 ) {
     val typo = LocalSaltTypography.current
@@ -270,11 +267,8 @@ private fun ParagraphBlockView(
                     alt = inline.alt() ?: "",
                     mediaByteCache = mediaByteCache,
                     inlineBadge = true,
-                    onClick = if (resolved.isNotBlank()) {
-                        {
-                            if (onImageClick != null) onImageClick(resolved, inline.alt() ?: "")
-                            else if (MarkdownDocument.isSafeExternalUri(resolved)) DesktopUtil.open(resolved)
-                        }
+                    onClick = if (MarkdownDocument.clickKindForRenderedImage(resolved) == MarkdownDocument.ClickKind.IMAGE) {
+                        { onImageClick(resolved, inline.alt() ?: "") }
                     } else null
                 )
             } else {
@@ -356,7 +350,7 @@ private fun BlockQuoteView(
     repoHtmlUrl: String,
     mediaByteCache: MediaByteCache,
     onLinkClick: (String) -> Unit,
-    onImageClick: ((String, String) -> Unit)?,
+    onImageClick: (String, String) -> Unit,
     modifier: Modifier
 ) {
     val colors = LocalSaltColors.current
@@ -546,24 +540,16 @@ private fun ImageBlockView(
     block: MarkdownDocument.ImageBlock,
     repoHtmlUrl: String,
     mediaByteCache: MediaByteCache,
-    onLinkClick: (String) -> Unit,
-    onImageClick: ((String, String) -> Unit)?,
+    onImageClick: (String, String) -> Unit,
     modifier: Modifier
 ) {
     val resolvedSrc = remember(block.src(), repoHtmlUrl) {
         MarkdownDocument.resolveImage(block.src(), repoHtmlUrl)
     }
-    val linkHref = block.linkHref().orEmpty()
-    val clickAction: (() -> Unit)? = when {
-        linkHref.isNotBlank() -> { { onLinkClick(linkHref) } }
-        resolvedSrc.isNotBlank() -> {
-            {
-                if (onImageClick != null) onImageClick(resolvedSrc, block.alt() ?: "")
-                else if (MarkdownDocument.isSafeExternalUri(resolvedSrc)) DesktopUtil.open(resolvedSrc)
-            }
-        }
-        else -> null
-    }
+    val clickAction: (() -> Unit)? =
+        if (MarkdownDocument.clickKindForRenderedImage(resolvedSrc) == MarkdownDocument.ClickKind.IMAGE) {
+            { onImageClick(resolvedSrc, block.alt() ?: "") }
+        } else null
 
     SaltAsyncImage(
         url = resolvedSrc,

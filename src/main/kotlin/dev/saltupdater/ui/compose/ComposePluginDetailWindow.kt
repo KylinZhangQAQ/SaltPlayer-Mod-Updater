@@ -859,7 +859,7 @@ private fun PluginChangelogSection(
     repoUrl: String = "",
     mediaByteCache: MediaByteCache? = null,
     onOpenFullChangelog: (() -> Unit)? = null,
-    onImageClick: ((String, String) -> Unit)? = null
+    onImageClick: (String, String) -> Unit
 ) {
     val colors = LocalSaltColors.current
     val typo = LocalSaltTypography.current
@@ -940,7 +940,14 @@ private fun PluginChangelogSection(
                                         repoHtmlUrl = repoUrl,
                                         mediaByteCache = mediaByteCache,
                                         onLinkClick = { url ->
-                                            if (MarkdownDocument.isSafeExternalUri(url)) DesktopUtil.open(url)
+                                            if (MarkdownDocument.clickKindForLink(url) == MarkdownDocument.ClickKind.IMAGE) {
+                                                val resolvedImage = MarkdownDocument.resolveImage(url, repoUrl)
+                                                if (resolvedImage.isNotBlank()) {
+                                                    onImageClick(resolvedImage, markdownImageLinkAlt(url))
+                                                }
+                                            } else if (MarkdownDocument.isSafeExternalUri(url)) {
+                                                DesktopUtil.open(url)
+                                            }
                                         },
                                         onImageClick = onImageClick
                                     )

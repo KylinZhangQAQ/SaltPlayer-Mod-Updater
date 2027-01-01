@@ -1,6 +1,7 @@
 package dev.saltupdater;
 
 import dev.saltupdater.core.DesktopUtil;
+import dev.saltupdater.core.FileExplorerService;
 import dev.saltupdater.core.Host;
 
 /** Static entry points referenced from preference_config.json. */
@@ -73,6 +74,6 @@ public final class ConfigActions {
             Host.toast("日志目录尚未就绪", Host.ToastType.WARNING);
             return;
         }
-        DesktopUtil.openFolder(plugin.paths().openableLogsDir());
+        FileExplorerService.openPluginManaged(plugin.paths().openableLogsDir(), plugin.paths(), "日志目录");
     }
 }

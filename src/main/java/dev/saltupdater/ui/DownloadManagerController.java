@@ -54,6 +54,12 @@ public final class DownloadManagerController {
         DownloadTaskSnapshot lastSnapshot;
         final DownloadSpeedTracker speedTracker;
         long lastTrackedDone = -1L;
+        String realPluginId = "";
+        DownloadTaskSnapshot.PermissionAuthState permissionState = DownloadTaskSnapshot.PermissionAuthState.NONE;
+        String permissionDetail = "";
+        long permissionRevision = 0L;
+        long authorizingStartedAtMs = 0L;
+        long lastEnableAttemptMs = 0L;
 
         TaskMeta(LongSupplier nanoClock) {
             this.speedTracker = new DownloadSpeedTracker(nanoClock);
@@ -63,7 +69,19 @@ public final class DownloadManagerController {
             speedTracker.reset();
             lastTrackedDone = -1L;
         }
+
+        void clearPermissionState() {
+            permissionState = DownloadTaskSnapshot.PermissionAuthState.NONE;
+            permissionDetail = "";
+            permissionRevision++;
+            authorizingStartedAtMs = 0L;
+            lastEnableAttemptMs = 0L;
+        }
     }
+
+    private static final long PERMISSION_POLL_INTERVAL_MS = 1_200L;
+    private static final long AUTHORIZING_PASSIVE_GRACE_MS = 3_000L;
+    private static final long ENABLE_RETRY_COOLDOWN_MS = 1_500L;
 
     private final List<ModRow> sourceTasks;
     private final Map<ModRow, String> sourceDetails;
@@ -72,6 +90,10 @@ public final class DownloadManagerController {
     private final UiDispatcher uiDispatcher;
     private final long progressThrottleMs;
     private final LongSupplier nanoClock;
+    private volatile java.util.function.BiConsumer<String, String> authorizeAction;
+    private volatile java.util.function.Function<String, dev.saltupdater.host.NativePluginImportAdapter.HostPluginRuntimeInfo> runtimeStateQuery;
+    private volatile java.util.function.Function<String, dev.saltupdater.host.NativePluginImportAdapter.ImportOutcome> enableLoadedPluginAction;
+    private volatile long lastPassivePermissionPollMs = 0L;
 
     private final Object stateLock = new Object();
     private final Map<String, TaskMeta> taskMeta = new HashMap<>();
@@ -256,6 +278,7 @@ public final class DownloadManagerController {
             meta.removed = false;
             meta.lastStatus = ModRow.Status.DOWNLOADING;
             meta.resetSpeed();
+            meta.clearPermissionState();
             gen = meta.generation;
             row.mutate(r -> {
                 r.status = ModRow.Status.DOWNLOADING;
@@ -304,6 +327,316 @@ public final class DownloadManagerController {
         cancelAction.accept(target);
         refreshNow(false);
         return true;
+    }
+
+    /** Registers the callback invoked when the user clicks "前往授权" on a task card. */
+    public void setAuthorizeAction(java.util.function.BiConsumer<String, String> action) {
+        this.authorizeAction = action;
+    }
+
+    /** Registers a live PF4J runtime query used to reconcile permission-waiting tasks automatically. */
+    public void setRuntimeStateQuery(
+            java.util.function.Function<String, dev.saltupdater.host.NativePluginImportAdapter.HostPluginRuntimeInfo> query) {
+        this.runtimeStateQuery = query;
+    }
+
+    /** Registers a safe enable callback used when a user completes permission authorization while plugin is still DISABLED. */
+    public void setEnableLoadedPluginAction(
+            java.util.function.Function<String, dev.saltupdater.host.NativePluginImportAdapter.ImportOutcome> action) {
+        this.enableLoadedPluginAction = action;
+    }
+
+    /** Marks an installed/imported task as waiting for host permission confirmation. */
+    public void markWaitingPermission(String taskId, String realPluginId, String detail) {
+        if (taskId == null || taskId.isBlank()) return;
+        synchronized (stateLock) {
+            TaskMeta meta = taskMeta.computeIfAbsent(taskId, k -> new TaskMeta(nanoClock));
+            if (meta.permissionState == DownloadTaskSnapshot.PermissionAuthState.STARTED) {
+                return;
+            }
+            if (realPluginId != null && !realPluginId.isBlank()) {
+                meta.realPluginId = realPluginId.trim();
+            }
+            meta.permissionState = DownloadTaskSnapshot.PermissionAuthState.WAITING_PERMISSION;
+            meta.permissionDetail = detail == null ? "已导入，等待宿主权限授权" : detail;
+            meta.permissionRevision++;
+        }
+        refreshNow(false);
+    }
+
+    /** Explicitly marks a task as STARTED (installed & enabled), locking against stale waiting regressions. */
+    public void markPermissionStarted(String taskId, String realPluginId, String detail) {
+        if (taskId == null || taskId.isBlank()) return;
+        synchronized (stateLock) {
+            TaskMeta meta = taskMeta.computeIfAbsent(taskId, k -> new TaskMeta(nanoClock));
+            if (realPluginId != null && !realPluginId.isBlank()) {
+                meta.realPluginId = realPluginId.trim();
+            }
+            meta.permissionState = DownloadTaskSnapshot.PermissionAuthState.STARTED;
+            meta.permissionDetail = detail == null ? "已安装 · 已启用" : detail;
+            meta.permissionRevision++;
+            ModRow row = rowById.get(taskId);
+            if (row != null) {
+                row.mutate(r -> {
+                    r.status = ModRow.Status.INSTALLED;
+                    r.percent = 100;
+                    r.message = meta.permissionDetail;
+                    r.error = null;
+                });
+                sourceDetails.put(row, meta.permissionDetail);
+            }
+        }
+        refreshNow(false);
+    }
+
+    /** Marks a permission-waiting task as actively navigating to / open in host permission UI. */
+    public void markAuthorizing(String taskId, String realPluginId, String detail) {
+        if (taskId == null || taskId.isBlank()) return;
+        synchronized (stateLock) {
+            TaskMeta meta = taskMeta.computeIfAbsent(taskId, k -> new TaskMeta(nanoClock));
+            if (meta.permissionState == DownloadTaskSnapshot.PermissionAuthState.STARTED) {
+                return;
+            }
+            if (realPluginId != null && !realPluginId.isBlank()) {
+                meta.realPluginId = realPluginId.trim();
+            }
+            meta.permissionState = DownloadTaskSnapshot.PermissionAuthState.AUTHORIZING;
+            meta.permissionDetail = detail == null ? "已打开宿主权限页面，请在 Salt Player 中完成授权" : detail;
+            meta.authorizingStartedAtMs = System.currentTimeMillis();
+            meta.permissionRevision++;
+        }
+        refreshNow(false);
+    }
+
+    /** Records a navigation failure when opening the host permission page so user can retry. */
+    public void markAuthorizationNavigationFailed(String taskId, String reason) {
+        if (taskId == null || taskId.isBlank()) return;
+        String safeReason = (reason == null || reason.isBlank()) ? "无法自动打开宿主授权页面" : reason.trim();
+        synchronized (stateLock) {
+            TaskMeta meta = taskMeta.computeIfAbsent(taskId, k -> new TaskMeta(nanoClock));
+            if (meta.permissionState == DownloadTaskSnapshot.PermissionAuthState.STARTED) {
+                return;
+            }
+            meta.permissionState = DownloadTaskSnapshot.PermissionAuthState.WAITING_PERMISSION;
+            meta.permissionDetail = "自动跳转授权页失败：" + safeReason + "，请点击「前往授权」重试";
+            meta.permissionRevision++;
+        }
+        refreshNow(false);
+    }
+
+    /**
+     * Triggers host permission navigation for {@code taskId} without ever re-downloading
+     * or re-importing the already-installed plugin.
+     */
+    public boolean triggerAuthorize(String taskId) {
+        if (taskId == null || taskId.isBlank()) return false;
+        String pluginId;
+        synchronized (stateLock) {
+            TaskMeta meta = taskMeta.get(taskId);
+            if (meta == null) return false;
+            if (meta.permissionState != DownloadTaskSnapshot.PermissionAuthState.WAITING_PERMISSION
+                    && meta.permissionState != DownloadTaskSnapshot.PermissionAuthState.AUTHORIZING
+                    && meta.permissionState != DownloadTaskSnapshot.PermissionAuthState.FAILED) {
+                return false;
+            }
+            pluginId = (meta.realPluginId != null && !meta.realPluginId.isBlank()) ? meta.realPluginId : taskId;
+        }
+        java.util.function.BiConsumer<String, String> action = this.authorizeAction;
+        if (action == null) {
+            markAuthorizationNavigationFailed(taskId, "宿主授权导航未就绪");
+            return false;
+        }
+        action.accept(taskId, pluginId);
+        return true;
+    }
+
+    /** Reconciles permission states using real PF4J state (enabling retry when plugin is DISABLED). */
+    public int reconcilePermissionStates() {
+        return reconcilePermissionStates(true);
+    }
+
+    /**
+     * Queries real host PF4J PluginState for all tasks currently waiting/authorizing permission
+     * and advances them accurately to STARTED, FAILED, or WAITING_PERMISSION (DISABLED).
+     *
+     * <p>Guarded by monotonic {@code permissionRevision} so stale async query results can NEVER
+     * overwrite a newer {@code STARTED} state. When {@code allowEnableAttempt} is {@code true}
+     * (e.g. user returned focus from Salt Player) and PF4J still reports {@code DISABLED}/{@code RESOLVED},
+     * attempts {@code enableLoadedPluginAction} (rate-limited) to distinguish "permission granted,
+     * ready to start" from "permission still declined".</p>
+     */
+    public int reconcilePermissionStates(boolean allowEnableAttempt) {
+        java.util.function.Function<String, dev.saltupdater.host.NativePluginImportAdapter.HostPluginRuntimeInfo> query =
+                this.runtimeStateQuery;
+        if (query == null) return 0;
+
+        record PendingTask(String taskId, String pluginId, long revision,
+                           DownloadTaskSnapshot.PermissionAuthState state,
+                           long authorizingStartedAtMs, long lastEnableAttemptMs) {}
+
+        List<PendingTask> pending = new ArrayList<>();
+        synchronized (stateLock) {
+            for (var entry : taskMeta.entrySet()) {
+                TaskMeta m = entry.getValue();
+                if (m.removed) continue;
+                if (m.permissionState == DownloadTaskSnapshot.PermissionAuthState.WAITING_PERMISSION
+                        || m.permissionState == DownloadTaskSnapshot.PermissionAuthState.AUTHORIZING
+                        || m.permissionState == DownloadTaskSnapshot.PermissionAuthState.AUTHORIZED) {
+                    String pid = (m.realPluginId != null && !m.realPluginId.isBlank()) ? m.realPluginId : entry.getKey();
+                    pending.add(new PendingTask(entry.getKey(), pid, m.permissionRevision,
+                            m.permissionState, m.authorizingStartedAtMs, m.lastEnableAttemptMs));
+                }
+            }
+        }
+        if (pending.isEmpty()) return 0;
+
+        int updated = 0;
+        long nowMs = System.currentTimeMillis();
+        var enableAction = this.enableLoadedPluginAction;
+
+        for (PendingTask item : pending) {
+            dev.saltupdater.host.NativePluginImportAdapter.HostPluginRuntimeInfo rt;
+            try {
+                rt = query.apply(item.pluginId());
+            } catch (Throwable ignored) {
+                continue;
+            }
+            if (rt == null || rt.state() == null) continue;
+
+            // Case 1: Host PF4J already reached STARTED (e.g. user authorized & enabled in Salt Player)
+            if (rt.state() == org.pf4j.PluginState.STARTED) {
+                if (applyReconciledStateIfCurrent(item.taskId(), item.revision(),
+                        DownloadTaskSnapshot.PermissionAuthState.STARTED,
+                        "已完成权限授权，插件已启用", "已安装 · 已启用")) {
+                    updated++;
+                }
+                continue;
+            }
+
+            // Case 2: Host PF4J reached FAILED
+            if (rt.state() == org.pf4j.PluginState.FAILED) {
+                String reason = rt.failureMessage();
+                String detail = reason.isBlank() ? "授权后插件启动失败" : "授权后启动失败：" + reason;
+                if (applyReconciledStateIfCurrent(item.taskId(), item.revision(),
+                        DownloadTaskSnapshot.PermissionAuthState.FAILED, detail, detail)) {
+                    updated++;
+                }
+                continue;
+            }
+
+            // Case 3: Still DISABLED / RESOLVED / STOPPED
+            if (allowEnableAttempt && enableAction != null
+                    && (nowMs - item.lastEnableAttemptMs()) >= ENABLE_RETRY_COOLDOWN_MS) {
+                synchronized (stateLock) {
+                    TaskMeta m = taskMeta.get(item.taskId());
+                    if (m == null || m.removed || m.permissionRevision != item.revision()
+                            || m.permissionState == DownloadTaskSnapshot.PermissionAuthState.STARTED) {
+                        continue;
+                    }
+                    m.lastEnableAttemptMs = nowMs;
+                }
+                dev.saltupdater.host.NativePluginImportAdapter.ImportOutcome enableOut;
+                try {
+                    enableOut = enableAction.apply(item.pluginId());
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                if (enableOut != null) {
+                    if (enableOut.status() == dev.saltupdater.host.NativePluginImportAdapter.Status.IMPORTED_AND_STARTED) {
+                        if (applyReconciledStateIfCurrent(item.taskId(), item.revision(),
+                                DownloadTaskSnapshot.PermissionAuthState.STARTED,
+                                "已完成权限授权，插件已启用", "已安装 · 已启用")) {
+                            updated++;
+                        }
+                    } else if (enableOut.status() == dev.saltupdater.host.NativePluginImportAdapter.Status.START_FAILED) {
+                        String detail = enableOut.detail() != null && !enableOut.detail().isBlank()
+                                ? enableOut.detail() : "授权后插件启动失败";
+                        if (applyReconciledStateIfCurrent(item.taskId(), item.revision(),
+                                DownloadTaskSnapshot.PermissionAuthState.FAILED, detail, detail)) {
+                            updated++;
+                        }
+                    } else if (enableOut.status() == dev.saltupdater.host.NativePluginImportAdapter.Status.REQUIRES_PERMISSION
+                            && item.state() == DownloadTaskSnapshot.PermissionAuthState.AUTHORIZING) {
+                        if (applyReconciledStateIfCurrent(item.taskId(), item.revision(),
+                                DownloadTaskSnapshot.PermissionAuthState.WAITING_PERMISSION,
+                                "已安装 · 未启用（尚未完成权限授权，可点击「前往授权」重试）", null)) {
+                            updated++;
+                        }
+                    }
+                }
+            } else if (item.state() == DownloadTaskSnapshot.PermissionAuthState.AUTHORIZING
+                    && (allowEnableAttempt || (nowMs - item.authorizingStartedAtMs()) >= AUTHORIZING_PASSIVE_GRACE_MS)) {
+                if (applyReconciledStateIfCurrent(item.taskId(), item.revision(),
+                        DownloadTaskSnapshot.PermissionAuthState.WAITING_PERMISSION,
+                        "已安装 · 未启用（尚未完成权限授权，可点击「前往授权」重试）", null)) {
+                    updated++;
+                }
+            }
+        }
+        if (updated > 0) {
+            refreshNow(false);
+        }
+        return updated;
+    }
+
+    /**
+     * Applies a reconciled permission state ONLY if {@code expectedRevision} still matches and the
+     * task has NOT already reached terminal {@code STARTED}. Prevents stale async queries from
+     * regressing an already-started plugin back to waiting/disabled.
+     */
+    public boolean applyReconciledStateIfCurrent(
+            String taskId,
+            long expectedRevision,
+            DownloadTaskSnapshot.PermissionAuthState nextState,
+            String detail,
+            String rowMessageOverride) {
+        synchronized (stateLock) {
+            TaskMeta m = taskMeta.get(taskId);
+            if (m == null || m.removed) return false;
+            if (m.permissionState == DownloadTaskSnapshot.PermissionAuthState.STARTED
+                    && nextState != DownloadTaskSnapshot.PermissionAuthState.STARTED) {
+                return false;
+            }
+            if (expectedRevision >= 0L && m.permissionRevision != expectedRevision) {
+                return false;
+            }
+            m.permissionState = nextState;
+            m.permissionDetail = detail == null ? "" : detail;
+            m.permissionRevision++;
+            ModRow row = rowById.get(taskId);
+            if (row != null && rowMessageOverride != null) {
+                row.mutate(r -> {
+                    if (nextState == DownloadTaskSnapshot.PermissionAuthState.STARTED) {
+                        r.status = ModRow.Status.INSTALLED;
+                        r.percent = 100;
+                        r.error = null;
+                    }
+                    r.message = rowMessageOverride;
+                });
+                sourceDetails.put(row, detail == null ? rowMessageOverride : detail);
+            }
+            return true;
+        }
+    }
+
+    public long permissionRevisionFor(String taskId) {
+        synchronized (stateLock) {
+            TaskMeta m = taskMeta.get(taskId);
+            return m != null ? m.permissionRevision : -1L;
+        }
+    }
+
+    public boolean hasPendingPermissionTasks() {
+        synchronized (stateLock) {
+            for (TaskMeta m : taskMeta.values()) {
+                if (!m.removed && (m.permissionState == DownloadTaskSnapshot.PermissionAuthState.WAITING_PERMISSION
+                        || m.permissionState == DownloadTaskSnapshot.PermissionAuthState.AUTHORIZING
+                        || m.permissionState == DownloadTaskSnapshot.PermissionAuthState.AUTHORIZED)) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     /**
@@ -464,6 +797,21 @@ public final class DownloadManagerController {
             DownloadTaskSnapshot candidate = DownloadTaskSnapshot.fromModRow(
                     row, meta.generation, detail, started, meta.cancelling, now,
                     useTracked, trackedSpeed, speedReady);
+            if (meta.permissionState != DownloadTaskSnapshot.PermissionAuthState.NONE) {
+                String overrideLabel = switch (meta.permissionState) {
+                    case WAITING_PERMISSION -> "等待权限授权";
+                    case AUTHORIZING -> "正在授权";
+                    case AUTHORIZED -> "已授权，正在启用";
+                    case STARTED -> "已安装 · 已启用";
+                    case FAILED -> "启动失败";
+                    default -> candidate.statusLabel();
+                };
+                String overrideMeta = (meta.permissionDetail != null && !meta.permissionDetail.isBlank())
+                        ? meta.permissionDetail : candidate.metaText();
+                candidate = candidate.withPermissionState(
+                        meta.realPluginId, meta.permissionState, meta.permissionDetail,
+                        overrideLabel, overrideMeta);
+            }
 
             // Reuse previous immutable snapshot instance if visible fields are unchanged
             if (meta.lastSnapshot != null && candidate.sameContent(meta.lastSnapshot)) {
@@ -503,7 +851,7 @@ public final class DownloadManagerController {
     private void ensureSyncSchedulerState() {
         synchronized (stateLock) {
             boolean needTick = !observers.isEmpty()
-                    && (currentState.activeCount() > 0 || pendingThrottledFlush);
+                    && (currentState.activeCount() > 0 || pendingThrottledFlush || hasPendingPermissionTasks());
             if (needTick && syncTask == null) {
                 if (syncScheduler == null || syncScheduler.isShutdown()) {
                     syncScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -515,6 +863,12 @@ public final class DownloadManagerController {
                 long period = Math.max(50L, progressThrottleMs > 0 ? progressThrottleMs : 150L);
                 syncTask = syncScheduler.scheduleAtFixedRate(() -> {
                     try {
+                        long now = System.currentTimeMillis();
+                        if (hasPendingPermissionTasks()
+                                && (now - lastPassivePermissionPollMs) >= PERMISSION_POLL_INTERVAL_MS) {
+                            lastPassivePermissionPollMs = now;
+                            reconcilePermissionStates(false);
+                        }
                         refreshNow(true);
                     } catch (RuntimeException ignored) {
                     }

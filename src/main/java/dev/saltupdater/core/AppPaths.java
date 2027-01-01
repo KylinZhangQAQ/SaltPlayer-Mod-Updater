@@ -27,6 +27,7 @@ public final class AppPaths {
     public final Path dataDir;
     public final Path updatesDir;
     public final Path downloadsDir;
+    public final Path importsDir;
     public final Path backupsDir;
     public final Path jobsDir;
     public final Path logsDir;
@@ -36,12 +37,15 @@ public final class AppPaths {
     public final Path ignoreFile;
     public final Path installScript;
     public final Path restartHistoryFile;
+    public final Path pendingRestartFile;
+    public final Path pendingImportsFile;
 
     public final Path physicalPluginsRoot;
     public final Path physicalDataDir;
     public final Path physicalLogsDir;
     public final Path physicalUpdatesDir;
     public final Path physicalDownloadsDir;
+    public final Path physicalImportsDir;
     public final Path physicalBackupsDir;
     public final Path physicalJobsDir;
     public final Path physicalInstallScript;
@@ -57,6 +61,7 @@ public final class AppPaths {
         this.dataDir = dataDirectory(context, workshopRoot);
         this.updatesDir = dataDir.resolve("updates");
         this.downloadsDir = updatesDir.resolve("downloads");
+        this.importsDir = updatesDir.resolve("imports");
         this.backupsDir = updatesDir.resolve("backups");
         this.jobsDir = updatesDir.resolve("jobs");
         this.logsDir = dataDir.resolve("logs");
@@ -66,6 +71,8 @@ public final class AppPaths {
         this.ignoreFile = dataDir.resolve("ignore.json");
         this.installScript = updatesDir.resolve("install.ps1");
         this.restartHistoryFile = updatesDir.resolve("restart-history.txt");
+        this.pendingRestartFile = updatesDir.resolve("pending-restart.json");
+        this.pendingImportsFile = updatesDir.resolve("pending-imports.json");
 
         this.logicalRoamingRoot = detectLogicalRoaming();
         this.physicalRoamingRoot = detectPhysicalRoaming(logicalRoamingRoot, pluginPath);
@@ -74,6 +81,7 @@ public final class AppPaths {
         this.physicalLogsDir = toPhysical(logsDir);
         this.physicalUpdatesDir = toPhysical(updatesDir);
         this.physicalDownloadsDir = toPhysical(downloadsDir);
+        this.physicalImportsDir = toPhysical(importsDir);
         this.physicalBackupsDir = toPhysical(backupsDir);
         this.physicalJobsDir = toPhysical(jobsDir);
         this.physicalInstallScript = toPhysical(installScript);
@@ -109,7 +117,7 @@ public final class AppPaths {
     }
 
     private void ensureDirectories() throws IOException {
-        for (Path directory : new Path[]{dataDir, updatesDir, downloadsDir, backupsDir, jobsDir, logsDir}) {
+        for (Path directory : new Path[]{dataDir, updatesDir, downloadsDir, importsDir, backupsDir, jobsDir, logsDir}) {
             Files.createDirectories(directory);
         }
     }
@@ -181,19 +189,88 @@ public final class AppPaths {
     }
 
     private Path toPhysical(Path logical) {
-        if (logical == null || logicalRoamingRoot == null || physicalRoamingRoot == null) {
-            return logical;
+        return mapLogicalToPhysical(logical, logicalRoamingRoot, physicalRoamingRoot);
+    }
+
+    /**
+     * Maps an MSIX-virtualized logical path under {@code logicalRoot} to its physical
+     * {@code LocalCache\Roaming} counterpart so external processes such as Windows Explorer
+     * can open the real directory. If the path is not under {@code logicalRoot} or is already
+     * physical, returns the normalized path unchanged without duplicating segments.
+     */
+    public static Path mapLogicalToPhysical(Path logical, Path logicalRoot, Path physicalRoot) {
+        if (logical == null) {
+            return null;
         }
-        String value = logical.toString();
-        String base = logicalRoamingRoot.toString();
+        Path normalized = logical.toAbsolutePath().normalize();
+        if (logicalRoot == null || physicalRoot == null) {
+            return normalized;
+        }
+        Path normLogicalRoot = logicalRoot.toAbsolutePath().normalize();
+        Path normPhysicalRoot = physicalRoot.toAbsolutePath().normalize();
+        String value = normalized.toString();
+        String physBase = normPhysicalRoot.toString();
+        // Guard against double-mapping if path is already under physicalRoot.
+        if (value.equalsIgnoreCase(physBase)
+                || (value.regionMatches(true, 0, physBase, 0, physBase.length())
+                && value.length() > physBase.length()
+                && (value.charAt(physBase.length()) == '\\' || value.charAt(physBase.length()) == '/'))) {
+            return normalized;
+        }
+        String base = normLogicalRoot.toString();
         if (value.equalsIgnoreCase(base)) {
-            return physicalRoamingRoot;
+            return normPhysicalRoot;
         }
         if (value.regionMatches(true, 0, base, 0, base.length())
                 && value.length() > base.length()
                 && (value.charAt(base.length()) == '\\' || value.charAt(base.length()) == '/')) {
             String rest = value.substring(base.length() + 1);
-            return physicalRoamingRoot.resolve(rest);
+            return normPhysicalRoot.resolve(rest).normalize();
+        }
+        return normalized;
+    }
+
+    /** Maps any logical path (including plugin install dirs) to an Explorer-openable physical path. */
+    public Path openablePath(Path path) {
+        return toPhysical(path);
+    }
+
+    /** Explorer-openable backups directory (physical LocalCache path on MSIX, logical on Steam/portable). */
+    public Path openableBackupsDir() {
+        return preferOpenable(physicalBackupsDir, backupsDir);
+    }
+
+    /** Explorer-openable updates directory. */
+    public Path openableUpdatesDir() {
+        return preferOpenable(physicalUpdatesDir, updatesDir);
+    }
+
+    /** Explorer-openable imports directory. */
+    public Path openableImportsDir() {
+        return preferOpenable(physicalImportsDir, importsDir);
+    }
+
+    /** Explorer-openable downloads directory. */
+    public Path openableDownloadsDir() {
+        return preferOpenable(physicalDownloadsDir, downloadsDir);
+    }
+
+    /** Explorer-openable plugins root directory. */
+    public Path openablePluginsRoot() {
+        return preferOpenable(physicalPluginsRoot, pluginsRoot);
+    }
+
+    /** Explorer-openable plugin data directory. */
+    public Path openableDataDir() {
+        return preferOpenable(physicalDataDir, dataDir);
+    }
+
+    private static Path preferOpenable(Path physical, Path logical) {
+        if (physical != null && Files.isDirectory(physical)) {
+            return physical;
+        }
+        if (physical != null) {
+            return physical;
         }
         return logical;
     }

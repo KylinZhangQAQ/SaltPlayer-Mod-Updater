@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -20,6 +21,15 @@ public final class MarkdownDocument {
     public enum Align {
         LEFT, CENTER, RIGHT
     }
+
+    /** Click destination selected for a rendered Markdown image or hyperlink. */
+    public enum ClickKind {
+        NONE, IMAGE, LINK
+    }
+
+    private static final Set<String> IMAGE_EXTENSIONS = Set.of(
+            ".png", ".jpg", ".jpeg", ".jfif", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif", ".tif", ".tiff"
+    );
 
     public sealed interface Block permits Heading, Paragraph, CodeBlock, BlockQuote,
             ListBlock, TableBlock, ImageBlock, ThematicBreak {
@@ -791,6 +801,76 @@ public final class MarkdownDocument {
         } catch (Exception ignored) {
             return false;
         }
+    }
+
+    /**
+     * Returns whether a Markdown link target clearly points at an image resource
+     * (by its path extension). Query strings and fragments are ignored, relative
+     * repository paths are accepted, and non-HTTP schemes are rejected.
+     */
+    public static boolean isImageUrl(String raw) {
+        if (raw == null) {
+            return false;
+        }
+        String value = raw.trim();
+        if (value.isEmpty() || value.startsWith("#")) {
+            return false;
+        }
+        int query = value.indexOf('?');
+        if (query >= 0) {
+            value = value.substring(0, query);
+        }
+        int fragment = value.indexOf('#');
+        if (fragment >= 0) {
+            value = value.substring(0, fragment);
+        }
+        value = value.trim();
+        if (value.isEmpty() || value.endsWith("/") || value.endsWith("\\")) {
+            return false;
+        }
+        String path = value;
+        try {
+            URI uri = URI.create(value.replace(" ", "%20"));
+            String scheme = uri.getScheme();
+            if (scheme != null) {
+                String lowerScheme = scheme.toLowerCase(Locale.ROOT);
+                if (!"http".equals(lowerScheme) && !"https".equals(lowerScheme)) {
+                    return false;
+                }
+            }
+            if (uri.getPath() != null && !uri.getPath().isEmpty()) {
+                path = uri.getPath();
+            }
+        } catch (Exception ignored) {
+            int schemeEnd = value.indexOf("://");
+            if (schemeEnd > 0) {
+                String lowerScheme = value.substring(0, schemeEnd).toLowerCase(Locale.ROOT);
+                if (!"http".equals(lowerScheme) && !"https".equals(lowerScheme)) {
+                    return false;
+                }
+            }
+        }
+        int slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+        String name = slash >= 0 ? path.substring(slash + 1) : path;
+        int dot = name.lastIndexOf('.');
+        if (dot <= 0 || dot == name.length() - 1) {
+            return false;
+        }
+        return IMAGE_EXTENSIONS.contains(name.substring(dot).toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * Rendered image clicks always target the internal viewer while the image
+     * source is present; an outer link never turns a displayed image into a
+     * browser navigation.
+     */
+    public static ClickKind clickKindForRenderedImage(String resolvedSrc) {
+        return resolvedSrc == null || resolvedSrc.isBlank() ? ClickKind.NONE : ClickKind.IMAGE;
+    }
+
+    /** Classifies a hyperlink click: clear image URLs use the internal viewer, everything else keeps the link handler. */
+    public static ClickKind clickKindForLink(String rawHref) {
+        return isImageUrl(rawHref) ? ClickKind.IMAGE : ClickKind.LINK;
     }
 
     /**

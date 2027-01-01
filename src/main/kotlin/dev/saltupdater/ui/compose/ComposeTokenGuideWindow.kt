@@ -354,7 +354,7 @@ private fun TokenGuideScreen(
                                         0, "", null, GitHubClient.detectTokenType(candidate), err, candidate
                                     )
                                     val savedOk = if (finalRes.valid()) {
-                                        controller.saveVerifiedGitHubTokenImmediate(candidate)
+                                        controller.saveVerifiedGitHubTokenImmediate(candidate, finalRes)
                                     } else {
                                         false
                                     }

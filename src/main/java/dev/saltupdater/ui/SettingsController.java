@@ -1,6 +1,9 @@
 package dev.saltupdater.ui;
 
 import dev.saltupdater.core.GitHubClient;
+import dev.saltupdater.core.GitHubTokenStateManager;
+import dev.saltupdater.core.CacheClearResult;
+import dev.saltupdater.core.Log;
 import dev.saltupdater.core.Settings;
 import dev.saltupdater.core.UiDispatcher;
 
@@ -21,6 +24,15 @@ import java.util.function.UnaryOperator;
  * immediately upon save.</p>
  */
 public final class SettingsController {
+    /** One consistent backup catalog snapshot: entry count, actual bytes and scan error. */
+    public record BackupSummary(int entries, long bytes, String error) {
+        public BackupSummary {
+            entries = Math.max(0, entries);
+            bytes = Math.max(0L, bytes);
+            error = error == null ? "" : error;
+        }
+    }
+
     public interface Subscription {
         void cancel();
 
@@ -37,6 +49,19 @@ public final class SettingsController {
 
         default long backupBytes() {
             return 0L;
+        }
+
+        default String backupError() {
+            return "";
+        }
+
+        /**
+         * Prefer this single-call snapshot over separate backupCount/backupBytes calls so
+         * the displayed count and size come from one scan. Legacy test doubles that only
+         * override backupCount/backupBytes keep working through this default.
+         */
+        default BackupSummary backupSummary() {
+            return new BackupSummary(backupCount(), backupBytes(), backupError());
         }
 
         default int clearBackups() {
@@ -73,6 +98,11 @@ public final class SettingsController {
         default void onOpenSolarTermCatalog() {
         }
 
+        default CompletableFuture<CacheClearResult> clearAllCaches() {
+            return CompletableFuture.completedFuture(
+                    CacheClearResult.failure("当前环境未接入缓存清理服务"));
+        }
+
         default void onApplied(SettingsSnapshot snapshot) {
         }
     }
@@ -80,6 +110,8 @@ public final class SettingsController {
     private final Settings liveSettings;
     private final Persistence persistence;
     private final UiDispatcher uiDispatcher;
+    private final GitHubTokenStateManager tokenStateManager;
+    private final Consumer<GitHubTokenStateManager.Snapshot> tokenStatusListener;
 
     private final Object stateLock = new Object();
     private final Object saveLock = new Object();
@@ -90,21 +122,57 @@ public final class SettingsController {
     private boolean saving = false;
     private int backupEntries;
     private long backupBytes;
+    private String backupError = "";
     private String saveNotice = "";
     private String saveError = "";
+    private boolean cacheClearing = false;
+    private String cacheNotice = "";
+    private String cacheError = "";
+    private GitHubTokenStateManager.Snapshot tokenStatus;
 
     private volatile SettingsState currentState;
     private final AtomicLong publishedCount = new AtomicLong();
 
     public SettingsController(Settings liveSettings, Persistence persistence, UiDispatcher uiDispatcher) {
+        this(liveSettings, persistence, uiDispatcher, null);
+    }
+
+    public SettingsController(
+            Settings liveSettings,
+            Persistence persistence,
+            UiDispatcher uiDispatcher,
+            GitHubTokenStateManager tokenStateManager) {
         this.liveSettings = liveSettings != null ? liveSettings : new Settings();
         this.persistence = persistence != null ? persistence : s -> true;
         this.uiDispatcher = Objects.requireNonNull(uiDispatcher, "uiDispatcher");
+        this.tokenStateManager = tokenStateManager;
         this.savedSnapshot = SettingsSnapshot.fromSettings(this.liveSettings);
         this.draftSnapshot = this.savedSnapshot;
-        this.backupEntries = Math.max(0, this.persistence.backupCount());
-        this.backupBytes = Math.max(0L, this.persistence.backupBytes());
+        BackupSummary initialBackup = readBackupSummary();
+        this.backupEntries = initialBackup.entries();
+        this.backupBytes = initialBackup.bytes();
+        this.backupError = initialBackup.error();
+        this.tokenStatus = tokenStateManager != null
+                ? tokenStateManager.snapshot()
+                : GitHubTokenStateManager.Snapshot.unconfigured();
         this.currentState = buildStateLocked();
+        if (this.tokenStateManager != null) {
+            this.tokenStatusListener = snap -> {
+                if (snap == null) return;
+                SettingsState next;
+                boolean changed;
+                synchronized (stateLock) {
+                    this.tokenStatus = snap;
+                    next = buildStateLocked();
+                    changed = !next.sameVisualState(currentState);
+                    if (changed) currentState = next;
+                }
+                if (changed) publish(next);
+            };
+            this.tokenStateManager.addStatusListener(this.tokenStatusListener);
+        } else {
+            this.tokenStatusListener = null;
+        }
     }
 
     public SettingsState state() {
@@ -171,14 +239,54 @@ public final class SettingsController {
         synchronized (stateLock) {
             this.savedSnapshot = SettingsSnapshot.fromSettings(liveSettings);
             this.draftSnapshot = this.savedSnapshot;
-            this.backupEntries = Math.max(0, persistence.backupCount());
-            this.backupBytes = Math.max(0L, persistence.backupBytes());
+            BackupSummary summary = readBackupSummary();
+            this.backupEntries = summary.entries();
+            this.backupBytes = summary.bytes();
+            this.backupError = summary.error();
             this.saveNotice = "";
             this.saveError = "";
             next = buildStateLocked();
             this.currentState = next;
         }
         publish(next);
+    }
+
+    /**
+     * Re-reads only the backup catalog statistics. The uncommitted settings draft, saved
+     * snapshot, dirty state, save notices and token/cache status are deliberately untouched,
+     * so opening or refreshing the settings window never discards user edits.
+     */
+    public SettingsState refreshBackupStats() {
+        BackupSummary summary = readBackupSummary();
+        SettingsState next;
+        boolean changed;
+        synchronized (stateLock) {
+            this.backupEntries = summary.entries();
+            this.backupBytes = summary.bytes();
+            this.backupError = summary.error();
+            next = buildStateLocked();
+            changed = !next.sameVisualState(currentState);
+            if (changed) {
+                currentState = next;
+            }
+        }
+        if (changed) {
+            publish(next);
+        }
+        return next;
+    }
+
+    private BackupSummary readBackupSummary() {
+        try {
+            BackupSummary summary = persistence.backupSummary();
+            return summary != null ? summary : new BackupSummary(0, 0L, "备份目录扫描未返回结果");
+        } catch (RuntimeException failure) {
+            String message = failure.getClass().getSimpleName()
+                    + (failure.getMessage() == null || failure.getMessage().isBlank()
+                    ? "" : ": " + failure.getMessage());
+            Log.warn("读取备份统计失败: " + message);
+            return new BackupSummary(0, 0L, "读取备份统计失败：" + message);
+        }
     }
 
     /**
@@ -350,6 +458,17 @@ public final class SettingsController {
      * without committing unrelated unsaved draft edits. Only called AFTER live verification passes.
      */
     public boolean saveVerifiedGitHubTokenImmediate(String verifiedToken) {
+        return saveVerifiedGitHubTokenImmediate(verifiedToken, null);
+    }
+
+    /**
+     * Immediately persists a verified GitHub Token to live settings and {@code config.json}
+     * without committing unrelated unsaved draft edits, and updates {@link GitHubTokenStateManager}
+     * so expired prompts clear and failed README/Market views recover automatically.
+     */
+    public boolean saveVerifiedGitHubTokenImmediate(
+            String verifiedToken,
+            GitHubClient.TokenVerificationResult verifyResult) {
         String clean = verifiedToken == null ? "" : verifiedToken.trim();
         SettingsSnapshot toPersist;
         synchronized (stateLock) {
@@ -375,6 +494,14 @@ public final class SettingsController {
                 ok = false;
                 errMsg = "写入配置文件异常：" + GitHubClient.sanitizeSecret(
                         ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName(), clean);
+            }
+            if (tokenStateManager != null) {
+                GitHubClient.TokenVerificationResult effectiveResult = verifyResult;
+                if (effectiveResult == null && !clean.isEmpty()) {
+                    effectiveResult = new GitHubClient.TokenVerificationResult(
+                            true, "", GitHubClient.detectTokenType(clean), 0, 0, "VALID", "Token 已验证并保存", "");
+                }
+                tokenStateManager.onTokenUpdated(clean, effectiveResult);
             }
             try {
                 persistence.onApplied(toPersist);
@@ -471,8 +598,11 @@ public final class SettingsController {
      */
     public boolean save() {
         SettingsSnapshot toSave;
+        String previousToken;
         synchronized (stateLock) {
             toSave = draftSnapshot;
+            previousToken = savedSnapshot != null && savedSnapshot.githubToken != null
+                    ? savedSnapshot.githubToken.trim() : "";
             saving = true;
             saveNotice = "";
             saveError = "";
@@ -492,6 +622,10 @@ public final class SettingsController {
             } catch (Exception ex) {
                 ok = false;
                 errMsg = "写入配置文件异常：" + (ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+            }
+            String nextToken = toSave.githubToken == null ? "" : toSave.githubToken.trim();
+            if (tokenStateManager != null && !Objects.equals(previousToken, nextToken)) {
+                tokenStateManager.onTokenUpdated(nextToken, null);
             }
             try {
                 persistence.onApplied(toSave);
@@ -521,14 +655,81 @@ public final class SettingsController {
         int removed = persistence.clearBackups();
         SettingsState next;
         synchronized (stateLock) {
-            backupEntries = Math.max(0, persistence.backupCount());
-            backupBytes = Math.max(0L, persistence.backupBytes());
+            BackupSummary summary = readBackupSummary();
+            backupEntries = summary.entries();
+            backupBytes = summary.bytes();
+            backupError = summary.error();
             saveNotice = "已清理 " + removed + " 个备份";
             next = buildStateLocked();
             currentState = next;
         }
         publish(next);
         return removed;
+    }
+
+    /**
+     * Starts a single-flight asynchronous full cache clear and publishes
+     * clearing / success / partial-failure feedback through {@link SettingsState}.
+     */
+    public CompletableFuture<CacheClearResult> clearCaches() {
+        SettingsState started;
+        synchronized (stateLock) {
+            if (cacheClearing) {
+                return CompletableFuture.completedFuture(CacheClearResult.inProgress());
+            }
+            cacheClearing = true;
+            cacheNotice = "";
+            cacheError = "";
+            started = buildStateLocked();
+            currentState = started;
+        }
+        publish(started);
+
+        CompletableFuture<CacheClearResult> future;
+        try {
+            future = persistence.clearAllCaches();
+            if (future == null) {
+                future = CompletableFuture.failedFuture(new IllegalStateException("缓存清理入口未返回结果"));
+            }
+        } catch (Throwable error) {
+            future = CompletableFuture.failedFuture(error);
+        }
+
+        return future.handle((result, error) -> {
+            CacheClearResult finalResult;
+            if (error != null) {
+                Throwable cause = error instanceof java.util.concurrent.CompletionException
+                        && error.getCause() != null ? error.getCause() : error;
+                Log.warn("缓存清理异常: " + cause.getClass().getSimpleName() + ": " + cause.getMessage());
+                finalResult = CacheClearResult.failure("缓存清理异常: " + cause.getMessage());
+            } else if (result == null) {
+                Log.warn("缓存清理未返回结果");
+                finalResult = CacheClearResult.failure("缓存清理未返回结果");
+            } else if (result.success() && result.diskFilesFailed() == 0) {
+                finalResult = result;
+            } else {
+                finalResult = result.success()
+                        ? CacheClearResult.failed(result.detail(), result.diskFilesDeleted(), result.diskFilesFailed(),
+                        result.memoryEntries(), result.decodedEntries(), result.contentEntries())
+                        : result;
+            }
+
+            SettingsState finished;
+            synchronized (stateLock) {
+                cacheClearing = false;
+                if (finalResult.success()) {
+                    cacheNotice = "缓存已清除，下次访问时将重新加载最新内容。";
+                    cacheError = "";
+                } else {
+                    cacheNotice = "";
+                    cacheError = "缓存清理未完全完成，请查看日志。";
+                }
+                finished = buildStateLocked();
+                currentState = finished;
+            }
+            publish(finished);
+            return finalResult;
+        });
     }
 
     public void triggerRestoreBackups() {
@@ -568,6 +769,9 @@ public final class SettingsController {
     }
 
     public void dispose() {
+        if (tokenStateManager != null && tokenStatusListener != null) {
+            tokenStateManager.removeStatusListener(tokenStatusListener);
+        }
         observers.clear();
     }
 
@@ -575,7 +779,12 @@ public final class SettingsController {
         return new SettingsState(
                 draftSnapshot, savedSnapshot, saving,
                 backupEntries, backupBytes, saveNotice, saveError,
-                System.currentTimeMillis()
+                System.currentTimeMillis(),
+                tokenStatus,
+                cacheClearing,
+                cacheNotice,
+                cacheError,
+                backupError
         );
     }
 
